@@ -17,6 +17,6 @@ It never executes scanned PHP, never follows symlinks, never modifies the source
 
 **Known limits:** the strength of this tool is comparison with official releases, not recognizing malicious code. With harmless home-made markers, an earlier version flagged only 4/14; after the design was changed in response, it flags 14/14 when the surrounding code could be verified, but only 6/14 when the theme was a custom one. Real malware has not been tested. For custom themes it also writes a review sheet listing every call that is not on an allowlist of display functions; on markers it had never seen, 7/12 were listed. Paid or custom code is always reported as unverifiable: reinstall it from the original source instead of carrying it over, even if nothing is found.
 
-**Status:** scanning and Cloudflare deployment behind Access have been run on real systems; static export has been run on a test site. The WAF rules, the AWS target and WordPress behind the Tunnel have only been validated, not deployed.
+**Status:** scanning, WordPress behind Access and Tunnel, static export and Cloudflare deployment have been run on real systems with a test site. The WAF rules and the AWS target have only been validated, not deployed.
 
 License: MIT

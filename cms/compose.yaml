@@ -1,7 +1,19 @@
 # 管理用WordPress。公開はしない。
 #   隔離して再構築する間:  docker compose up -d
 #   Accessの準備ができたら: docker compose --profile tunnel up -d
+#   WP-CLIを使う:          docker compose run --rm cli wp plugin list
 name: clean-migrate-cms
+x-wp-env: &wp-env
+  WORDPRESS_DB_HOST: db
+  WORDPRESS_DB_NAME: wordpress
+  WORDPRESS_DB_USER: wordpress
+  WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
+  WORDPRESS_TABLE_PREFIX: ${TABLE_PREFIX:-wp_}
+  WORDPRESS_CONFIG_EXTRA: |
+    define('WP_HOME', 'https://${CMS_HOSTNAME:?}');
+    define('WP_SITEURL', 'https://${CMS_HOSTNAME:?}');
+    define('DISALLOW_FILE_EDIT', true);
+    define('DISABLE_WP_CRON', true);
 services:
   db:
     image: ${MARIADB_IMAGE:?}
@@ -21,19 +33,32 @@ services:
     image: ${WORDPRESS_IMAGE:?}
     restart: unless-stopped
     depends_on: { db: { condition: service_healthy } }
-    environment:
-      WORDPRESS_DB_HOST: db
-      WORDPRESS_DB_NAME: wordpress
-      WORDPRESS_DB_USER: wordpress
-      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
-      WORDPRESS_TABLE_PREFIX: ${TABLE_PREFIX:-wp_}
-      WORDPRESS_CONFIG_EXTRA: |
-        define('WP_HOME', 'https://${CMS_HOSTNAME:?}');
-        define('WP_SITEURL', 'https://${CMS_HOSTNAME:?}');
-        define('DISALLOW_FILE_EDIT', true);
+    environment: *wp-env
     volumes: ["wp:/var/www/html"]
     # 静的書き出し用。この端末の中からしか開けない
-    ports: ["127.0.0.1:8080:80"]
+    ports: ["127.0.0.1:${EXPORT_PORT:-8080}:80"]
+    networks: [internal, egress]
+  # 予約投稿や更新の確認。WordPressが自分のURLへつなぐ標準の方法は、Accessに止められるため使わない
+  cron:
+    image: ${WPCLI_IMAGE:-wordpress:cli}
+    restart: unless-stopped
+    init: true
+    user: "33:33"
+    depends_on: [wordpress]
+    environment:
+      <<: *wp-env
+      HOME: /tmp
+    command: ["sh", "-c", "while :; do wp core is-installed 2>/dev/null && wp cron event run --due-now; sleep 300; done"]
+    volumes: ["wp:/var/www/html"]
+    networks: [internal, egress]
+  cli:
+    image: ${WPCLI_IMAGE:-wordpress:cli}
+    profiles: [tools]
+    user: "33:33" # wordpressイメージのwww-dataと同じ番号
+    environment:
+      <<: *wp-env
+      HOME: /tmp
+    volumes: ["wp:/var/www/html"]
     networks: [internal, egress]
   cloudflared:
     image: ${CLOUDFLARED_IMAGE:?}
