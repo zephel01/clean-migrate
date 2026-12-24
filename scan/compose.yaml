@@ -1,0 +1,30 @@
+# 検査専用の隔離環境。原本は読み取り専用で渡し、本検査は通信なしで行う。
+#   export CASE=/srv/cases/case-001 SCAN_USER=$(id -u):$(id -g)     # CASEは絶対パス
+#   docker compose build
+#   docker compose run --rm definitions   # ClamAVの定義を更新(通信あり、原本は渡さない)
+#   docker compose run --rm prepare       # 公式の照合情報だけを取る(通信あり)
+#   docker compose run --rm scan          # 本検査(通信なし、ClamAVあり)。結果は $CASE/report
+name: clean-migrate-scan
+x-common: &common
+  build: { context: .., dockerfile: scan/Dockerfile }
+  image: clean-migrate-scan
+  user: "${SCAN_USER:?}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  tmpfs: ["/tmp:noexec,nosuid,size=2g"]
+services:
+  definitions:
+    <<: *common
+    entrypoint: ["freshclam", "--config-file=/etc/clamav/scan.conf", "--datadir=/var/lib/clamav", "--stdout"]
+    volumes: ["./clamav-db:/var/lib/clamav"]
+  prepare:
+    <<: *common
+    command: ["scan", "/in", "--checksum-cache", "/cache", "--out", "/tmp/out"]
+    volumes: ["${CASE:?}/files:/in:ro", "${CASE:?}/cache:/cache"]
+  scan:
+    <<: *common
+    network_mode: none
+    command: ["scan", "/in", "--sql", "/db/${DB:-db.sql.gz}", "--offline", "--clamav", "--checksum-cache", "/cache", "--out", "/out"]
+    volumes: ["${CASE:?}/files:/in:ro", "${CASE:?}/db:/db:ro", "${CASE:?}/cache:/cache:ro", "${CASE:?}/report:/out", "./clamav-db:/var/lib/clamav:ro"]

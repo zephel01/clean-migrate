@@ -1,0 +1,13 @@
+__pycache__/
+.env
+*.tfvars
+*.tfstate*
+.terraform/
+reports/
+work/
+dist/
+*.sql
+*.sql.gz
+clamav-db/
+case-*/
+*.tar

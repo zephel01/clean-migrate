@@ -1,0 +1,51 @@
+# 管理用WordPress。公開はしない。
+#   隔離して再構築する間:  docker compose up -d
+#   Accessの準備ができたら: docker compose --profile tunnel up -d
+name: clean-migrate-cms
+services:
+  db:
+    image: ${MARIADB_IMAGE:?}
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes: ["db:/var/lib/mysql"]
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      retries: 12
+  wordpress:
+    image: ${WORDPRESS_IMAGE:?}
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_NAME: wordpress
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
+      WORDPRESS_TABLE_PREFIX: ${TABLE_PREFIX:-wp_}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_HOME', 'https://${CMS_HOSTNAME:?}');
+        define('WP_SITEURL', 'https://${CMS_HOSTNAME:?}');
+        define('DISALLOW_FILE_EDIT', true);
+    volumes: ["wp:/var/www/html"]
+    # 静的書き出し用。この端末の中からしか開けない
+    ports: ["127.0.0.1:8080:80"]
+    networks: [internal, egress]
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:?}
+    profiles: [tunnel]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    networks: [egress]
+networks:
+  internal: { internal: true }
+  egress: {}
+volumes:
+  db: {}
+  wp: {}
