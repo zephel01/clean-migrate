@@ -29,7 +29,7 @@ WordPressサイトを、古いサーバーの中身を丸ごと写さずに移�
 
 ## 使い方
 
-Python 3.9以上が必要です。Cloudflareへの公開にはNode.js、AWSへの公開にはAWS CLIも使います。
+Python 3.10以上が必要です。Cloudflareへの公開にはNode.js、AWSへの公開にはAWS CLIも使います。
 
 取り出しと検査は、隔離した環境で行う `scan/` の一式(取り出しスクリプトとコンテナ)を使うのが安全です。
 
