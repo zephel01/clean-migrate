@@ -173,12 +173,14 @@ HIGHが出たファイルは捨てる。`.htaccess` は持ち込まない。SVG�
 
 ```bash
 cd infra/cloudflare && cp terraform.tfvars.example terraform.tfvars   # 記入
-export CLOUDFLARE_API_TOKEN=...   # DNS、Access、Tunnel、WAFの編集権限だけを持つトークン
+export CLOUDFLARE_API_TOKEN=...   # DNS、Access、Tunnel、ゾーン WAFの編集権限だけを持つトークン
 terraform init && terraform plan -out tfplan   # 内容を読む
 terraform apply tfplan
 ```
 
 - WAFは既定で触らない。`manage_waf = true` にすると**ゾーンの既存カスタムルールを置き換える**ため、先に既存ルールを確認して取り込む。
+- `terraform plan` に `403 Forbidden` の警告が出たら、トークンに「ゾーン WAF: 編集」が足りない。件数が正しく見えても `apply` は失敗する。
+- レート制限は `/wp-login.php` だけを見て、ホスト名では絞らない(Freeプランの制限)。**同じゾーンにほかのWordPressがあれば、そこにも効く。** 止めるのは10秒間だけで、連打を遅くするもの。ログインを守る本体はAccess。
 - ダッシュボードの Networking > Tunnels でトークンを取り、`cms/.env` の `TUNNEL_TOKEN` に入れ、`docker compose --profile tunnel up -d` で起動する。
 
 - [ ] 許可していない人が `https://cms.example.com/` を開くとログイン画面で止まる
