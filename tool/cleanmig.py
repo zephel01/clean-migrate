@@ -1150,6 +1150,18 @@ SKIP_PATH = re.compile(r"^/(wp-admin|wp-json|wp-login\.php|xmlrpc\.php|wp-cron\.
 STRIP_HEAD = re.compile(rb"<meta name=[\"']generator[\"'][^>]*>\s*|<link[^>]*(?:EditURI|api\.w\.org|wp-json|xmlrpc\.php)[^>]*>\s*", re.I)
 
 
+AGO = re.compile(r'(<time\b[^>]*\bdatetime="(\d{4})-(\d\d)-(\d\d)[^"]*"[^>]*>\s*(?:<a\b[^>]*>\s*)?)'
+                 r"(\d+\s*(?:秒|分|時間|日|週間|週|か月|ヶ月|カ月|年)(?:前|後)|\d+ \w+ (?:ago|from now))(?=\s*(?:</a>\s*)?</time>)", re.I)
+
+
+def fix_ago(body):
+    """「6分前」のような表示は書き出した時点で固まってしまうので、日付に置き換える。(本文, 件数)"""
+    text = body.decode("utf-8", "surrogateescape")
+    ja = re.search(r'<html[^>]*\blang="ja', text, re.I)
+    text, n = AGO.subn(lambda m: m.group(1) + ("%s年%d月%d日" % (m.group(2), int(m.group(3)), int(m.group(4))) if ja else "-".join(m.group(2, 3, 4))), text)
+    return text.encode("utf-8", "surrogateescape"), n
+
+
 def save_name(path, is_html):
     name = urllib.parse.unquote(path)
     if "\0" in name or "\\" in name or any(s in (".", "..") for s in name.split("/")) or re.search(r"%2f|%00", path, re.I):
@@ -1214,10 +1226,11 @@ def cmd_export(a):
     dynamic, forms, errors, redirects = Counter(), set(), [], []
     queue, seen, saved = deque(["/"] + a.path + ["/wp-sitemap.xml", "/sitemap.xml", "/robots.txt", "/favicon.ico"]), set(), {}
     optional = {"/wp-sitemap.xml", "/sitemap.xml", "/robots.txt", "/favicon.ico"}
+    ago = 0
     # 404ページは先に取り、そのページだけが使うファイルも書き出しの対象に入れる
     status, hd, body = fetch("/cleanmig-404-" + hashlib.sha1(cms.encode()).hexdigest()[:12] + "/")
     if status == 404 and "html" in (hd.get("Content-Type") or ""):
-        body = STRIP_HEAD.sub(b"", body)
+        body, ago = fix_ago(STRIP_HEAD.sub(b"", body))
         assets = parse_html(body).links + asset_urls(body, own)
         queue.extend(x for x in (local(f, "/") for f in assets) if x and re.search(ASSET_EXT + "$", x, re.I))
         (out / "404.html").write_bytes(rewrite(body))
@@ -1249,7 +1262,8 @@ def cmd_export(a):
             continue
         found = []
         if is_html:
-            body = STRIP_HEAD.sub(b"", body)
+            body, n = fix_ago(STRIP_HEAD.sub(b"", body))
+            ago += n
             p = parse_html(body)
             found = p.links
             forms.update("%s %s" % (path, act or "(同じページ)") for m, act in p.forms if m == "post")
@@ -1276,6 +1290,8 @@ def cmd_export(a):
     if rules:
         (out / "_redirects").write_text("\n".join(rules) + "\n", "utf-8")
     print("書き出し: %d ファイル、転送 %d 件 → %s" % (len(saved), len(rules), out))
+    if ago:
+        print("「○分前」のような表示を日付に置き換え: %d か所" % ago)
     for title, items in (("静的配信では動かない送信フォーム(別の受け口が必要)", sorted(forms)),
                          ("静的化できない検索・絞り込みのURL", sorted(dynamic)), ("取得できなかったもの", errors)):
         if items:

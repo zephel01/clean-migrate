@@ -236,6 +236,13 @@ class Export(Base):
         self.assertEqual(code, 1)
         self.assertIn("/no.png が 404", text)
 
+    def test_relative_dates_become_absolute(self):
+        t = '<html lang="%s"><time datetime="2026-12-05T08:00:00+09:00">%s</time>'
+        for lang, old, new in (("ja", "6分前", "2026年12月5日"), ("ja", '<a href="/x/">2か月前</a>', '<a href="/x/">2026年12月5日</a>'),
+                               ("en-US", "3 days ago", "2026-12-05"), ("ja", "12月 5, 2026", "12月 5, 2026")):
+            self.assertEqual(c.fix_ago((t % (lang, old)).encode())[0].decode(), t % (lang, new))
+        self.assertEqual(c.fix_ago("<p>創業は3年前</p>".encode()), ("<p>創業は3年前</p>".encode(), 0))
+
     def test_unsafe_names(self):
         for p in ("/../x", "/a/%2e%2e/x", "/a%2Fb", "/a%5Cb"):
             self.assertIsNone(c.save_name(p, False), p)
