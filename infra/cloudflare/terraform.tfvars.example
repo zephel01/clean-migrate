@@ -1,0 +1,9 @@
+account_id       = "00000000000000000000000000000000"
+zone_id          = "00000000000000000000000000000000"
+team_name        = "example"
+public_hostnames = ["www.example.com", "example.com"]
+cms_hostname     = "cms.example.com"
+cms_emails       = ["owner@example.com"]
+preview_hostname = "preview.example.com"
+preview_emails   = ["owner@example.com", "customer@example.com"]
+manage_waf       = false

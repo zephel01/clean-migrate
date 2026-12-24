@@ -1,0 +1,40 @@
+# 置き場所: oss/.github/workflows/test.yml
+name: test
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tool:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "${{ matrix.python }}" }
+      - run: python -m unittest discover -s tool/tests
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with: { terraform_version: "1.17.3" }
+      - name: Terraform
+        working-directory: infra/cloudflare
+        run: terraform fmt -check && terraform init -backend=false && terraform validate
+      - name: CloudFormation
+        run: pipx run cfn-lint==1.64.0 -r us-east-1 -t infra/aws/site.yaml
+      - name: Compose
+        run: |
+          CMS_HOSTNAME=x DB_PASSWORD=x WORDPRESS_IMAGE=x MARIADB_IMAGE=x CLOUDFLARED_IMAGE=x docker compose -f cms/compose.yaml --profile tunnel config -q
+          CASE=/tmp/case SCAN_USER=1000:1000 docker compose -f scan/compose.yaml config -q
+      - name: Scan image starts as a non-root user
+        run: |
+          chmod 600 tool/cleanmig.py
+          docker build -q -t scan -f scan/Dockerfile .
+          docker run --rm --network none --read-only --user 12345:12345 scan --version

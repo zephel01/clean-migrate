@@ -1,0 +1,1501 @@
+#!/usr/bin/env python3
+"""cleanmig - 汚染を持ち込まない移転のための診断・書き出し・公開前検査・デプロイ。
+
+  scan    WordPress / 静的サイトのファイル一式とDBダンプを診断する(読み取り専用)
+  export  手元の隔離環境で再構築したWordPressを静的ファイルへ書き出す
+  gate    公開するフォルダを検査し、問題があれば止める
+  deploy  gate を通ったものだけを Cloudflare / AWS へ公開する(既定は予行)
+
+Python 3.9+ の標準ライブラリだけで動く。診断対象のPHPは一切実行しない。
+"""
+import argparse
+import datetime as dt
+import gzip
+import hashlib
+import html
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from collections import Counter, deque
+from html.parser import HTMLParser
+from pathlib import Path
+
+VERSION = "0.2.0"
+CF_CLI = "cf@1.4.0"
+SEV = {"HIGH": 0, "MEDIUM": 1, "INFO": 2}
+READ_LIMIT = 8 * 1024 * 1024
+ZIP_LIMIT = 60 * 1024 * 1024
+UA = "cleanmig/" + VERSION
+UNVERIFIED = "公式と照合できない。内容の検査だけでは見逃しが多いため、旧サーバーから持ち込まず原本から入れ直す"
+MEDIA_EXT = re.compile(r"\.(jpe?g|png|gif|webp|avif|bmp|ico|heic|pdf|mp[34]|m4[av]|mov|webm|ogg|wav|docx?|xlsx?|pptx?|csv|txt|vtt|css)$", re.I)
+
+PHP_EXT = re.compile(r"\.(php\d?|phtml|phar|pht|phps|inc)(\.|$)", re.I)
+SERVER_EXT = re.compile(r"\.(php\d?|phtml|phar|pht|phps|cgi|pl|py|rb|asp|aspx|jsp|sh|exe|dll|so)$", re.I)
+# 画像やフォントの中に偶然現れる "<?=" を拾わないよう、後ろに読める文字が続くものだけを見る
+PHP_TAG = re.compile(rb"<\?(?:php[\s/]|=\s*[$@\w(`'\"][\x20-\x7e\s]{7,})", re.I)
+
+STRONG_PHP = [
+    (re.compile(rb"\b(?:eval|assert)\s*\(\s*@?\s*(?:base64_decode|gzinflate|gzuncompress|str_rot13|hex2bin|strrev|\$_(?:GET|POST|REQUEST|COOKIE|SERVER))", re.I),
+     "難読化した文字列、または外部入力をPHPとして実行"),
+    (re.compile(rb"\b(?:system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec)\s*\(\s*@?\s*(?:\$_(?:GET|POST|REQUEST|COOKIE|SERVER)|base64_decode)", re.I),
+     "外部入力をOSコマンドとして実行"),
+    (re.compile(rb"\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]{1,60}\]\s*\(", re.I), "外部入力を関数名として呼び出し"),
+    (re.compile(rb"\b(?:include|require)(?:_once)?\s*\(?\s*@?\s*\$_(?:GET|POST|REQUEST|COOKIE)", re.I), "外部入力で指定したファイルを読み込み"),
+    (re.compile(rb"\bfile_put_contents\s*\([^;]{0,200}\$_(?:GET|POST|REQUEST|COOKIE)", re.I), "外部入力をファイルへ書き込み"),
+    (re.compile(rb"(\$\w+)\s*=\s*@?\s*\$_(?:GET|POST|REQUEST|COOKIE)\b[^;]{0,100};.{0,400}?\b(?:eval|assert|system|shell_exec|passthru|popen|proc_open)\s*\(\s*@?\s*\1\b", re.I | re.S),
+     "外部入力を変数経由でコードやコマンドとして実行"),
+    (re.compile(rb"\b(?:array_map|array_filter|array_walk|usort|uasort|call_user_func(?:_array)?|register_shutdown_function)\s*\([^;]{0,120}?['\"](?:assert|system|exec|shell_exec|passthru|eval)['\"]", re.I),
+     "コード実行の関数をコールバックとして呼び出し"),
+    (re.compile(rb"\bpreg_replace\s*\(\s*(['\"])([^\w\s\\])(?:(?!\1).){0,200}?\2[a-z]*e[a-z]*\1\s*,", re.I), "preg_replace の e 修飾子によるコード実行"),
+    (re.compile(rb"\b(?:FilesMan|WSO_VERSION|c99shell|r57shell|b374k)\b", re.I), "既知のWebシェルの名称"),
+]
+WEAK_PHP = [
+    (re.compile(rb"\beval\s*\(", re.I), "eval の使用"),
+    (re.compile(rb"(\$\w+)\s*=\s*(?:['\"]\w{1,12}['\"]\s*\.\s*)+['\"]\w{1,12}['\"]\s*;.{0,400}?\1\s*\(", re.S), "分割した文字列を関数名として呼び出し"),
+    (re.compile(rb"(?:[;{}]|<\?php)\s*(?:echo|print|return|\$\w+\s*=)\s*@?\s*`[^`\r\n]{1,200}`", re.I), "バッククォートによるコマンド実行"),
+    (re.compile(rb"\bfile_put_contents\s*\([^;]{0,200}base64_decode", re.I), "符号化されたデータをファイルへ書き込み"),
+    (re.compile(rb"\bcreate_function\s*\(", re.I), "create_function の使用"),
+    (re.compile(rb"[A-Za-z0-9+/]{1500,}={0,2}"), "1500文字を超える符号化文字列"),
+    (re.compile(rb"(?:\\x[0-9a-f]{2}){40,}", re.I), "長い16進エスケープ文字列"),
+]
+JS_BAD = [
+    (re.compile(rb"\beval\s*\(\s*(?:atob|unescape|String\.fromCharCode|decodeURIComponent)\s*\(", re.I), "難読化したJavaScriptの実行"),
+    (re.compile(rb"String\.fromCharCode\s*\((?:\s*\d{1,3}\s*,){25,}", re.I), "文字コード列で隠したJavaScript"),
+    (re.compile(rb"document\.write\s*\(\s*(?:atob|unescape)\s*\(", re.I), "難読化したHTMLの書き込み"),
+]
+SECRETS = [
+    (re.compile(rb"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----"), "秘密鍵"),
+    (re.compile(rb"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), "AWSアクセスキー"),
+    (re.compile(rb"define\s*\(\s*['\"]DB_PASSWORD['\"]"), "wp-config.php のDBパスワード定義"),
+]
+SENSITIVE_NAME = re.compile(
+    r"(\.(sql|sql\.gz|bak|old|orig|swp|log|pem|key|p12|pfx|env|ini|zip|tar|tgz|gz|7z|rar)$|^wp-config|^debug\.log$|~$)", re.I)
+DROPINS = {"advanced-cache.php", "db.php", "db-error.php", "install.php", "maintenance.php", "object-cache.php",
+           "php-error.php", "fatal-error-handler.php", "sunrise.php", "blog-deleted.php", "blog-inactive.php",
+           "blog-suspended.php"}
+SLUG = re.compile(r"^[A-Za-z0-9._-]{1,120}$")
+HOSTNAME = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+# ---- ランサムウェアの痕跡 ----
+NOTE_NAME = re.compile(
+    r"(how[_\- ]*to[_\- ]*(?:decrypt|restore|recover|unlock|get[_\- ]*back)|decrypt[_\- ]*(?:instruction|info|my|your|file|me)"
+    r"|(?:restore|recover|unlock)[_\- ]*(?:my|your|all)?[_\- ]*(?:files|data)|ransom[_\- ]*note|read[_\- ]*me[_\- ]*(?:for|to)[_\- ]*(?:decrypt|restore|unlock|recover)"
+    r"|files?[_\- ]*(?:are|been)?[_\- ]*encrypted)[^/]*\.(?:txt|html?|hta|php|md|rtf|url)$", re.I)
+PAY = re.compile(rb"bitcoin|\bBTC\b|monero|\bXMR\b|tor browser|\.onion\b", re.I)
+LOCK = re.compile("encrypted|decrypt|暗号化|復号".encode(), re.I)
+MAGIC = {"jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",), "png": (b"\x89PNG",), "gif": (b"GIF8",), "pdf": (b"%PDF",),
+         "webp": (b"RIFF",), "zip": (b"PK",), "docx": (b"PK",), "xlsx": (b"PK",), "pptx": (b"PK",), "woff": (b"wOFF",), "woff2": (b"wOF2",),
+         "mp4": (), "mp3": ()}
+KNOWN_MAGIC = tuple(m for v in MAGIC.values() for m in v) + (b"\x1f\x8b", b"BM", b"\x00\x00\x01\x00", b"II*\x00", b"MM\x00*", b"ID3", b"\xff\xfb")
+TEXT_EXT = {"php", "css", "js", "html", "htm", "txt", "json", "xml", "svg", "md", "po", "csv", "sql", "scss", "yml", "yaml"}
+PACKED_EXT = {"gz", "br", "zst", "xz", "bz2", "map", "webp", "avif", "bak", "old", "orig", "tmp", "part", "gpg", "asc", "sig"}
+
+
+def entropy(b):
+    n = len(b)
+    return -sum(c / n * math.log2(c / n) for c in Counter(b).values()) if n else 0.0
+
+
+def looks_encrypted(ext, data):
+    """拡張子から期待される中身ではなく、既知の形式でもなく、乱数のように見える。"""
+    head = data[:65536]
+    if len(head) < 512 or head.startswith(KNOWN_MAGIC) or head[4:8] == b"ftyp":
+        return False
+    return (ext in TEXT_EXT or MAGIC.get(ext)) and entropy(head) > (7.8 if len(head) >= 4096 else 7.2)
+
+
+def check_ransom(rel, data, rep):
+    name = rel.rsplit("/", 1)[-1].lower()
+    parts = name.split(".")
+    ext = parts[-1] if len(parts) > 1 else ""
+    if NOTE_NAME.search(name):
+        rep.add("HIGH", "脅迫文", rel, "身代金の要求文によくあるファイル名")
+    if ext in ("txt", "html", "htm", "hta", "php", "md", "") and len(data) < 200000:
+        a, b = PAY.search(data), LOCK.search(data)
+        if a and b:
+            rep.add("HIGH", "脅迫文", rel, "暗号化と支払い手段の両方に触れた文章", around(data, b))
+    if looks_encrypted(ext, data):
+        rep.encrypted.append((rel, "." + ext, "中身"))
+    elif len(parts) > 2 and ext not in PACKED_EXT and ext not in TEXT_EXT and ext not in MAGIC and (parts[-2] in TEXT_EXT or parts[-2] in MAGIC) \
+            and len(data) >= 512 and not data.startswith(KNOWN_MAGIC) and entropy(data[:65536]) > 7.2:
+        rep.encrypted.append((rel, "." + ext, "拡張子の追加"))
+
+
+def summarize_ransom(rep):
+    by = Counter(e for _, e, k in rep.encrypted if k == "拡張子の追加")
+    total = len(rep.encrypted)
+    for rel, e, kind in rep.encrypted[:20]:
+        rep.add("HIGH" if total >= 5 else "MEDIUM", "暗号化の疑い", rel, "読めるはずの中身が乱数のようになっている" + ("(%s が付け足されている)" % e if kind != "中身" else ""))
+    if total > 20:
+        rep.add("HIGH", "暗号化の疑い", "全体", "同じ状態のファイルが合計 %d 個" % total, ", ".join("%s %d個" % x for x in by.most_common(3)))
+    rep.checked.add("ランサムウェア")
+
+
+def clamav(root, rep):
+    exe = shutil.which("clamscan")
+    if not exe:
+        raise SystemExit("clamscan が見つかりません。ClamAVを入れるか、--clamav を外してください")
+    ver = subprocess.run([exe, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout.strip()
+    r = subprocess.run([exe, "--recursive", "--infected", "--no-summary", "--stdout", "--max-filesize=100M", "--max-scansize=400M",
+                        "--follow-dir-symlinks=0", "--follow-file-symlinks=0", str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    if r.returncode not in (0, 1):
+        rep.gap("ClamAVが正常に終わらなかった: " + clean(r.stderr or r.stdout))
+        return
+    rep.fact("ClamAV", ver)
+    rep.checked.add("既知のマルウェア")
+    for line in r.stdout.splitlines():
+        m = re.match(r"(.*): (\S.*) FOUND$", line)
+        if m:
+            rep.add("HIGH", "既知のマルウェア", os.path.relpath(m.group(1), root), "ClamAVの定義に一致", m.group(2))
+
+
+# ---- 使い続けたいテーマの検査票: 怪しいものを探すのではなく、悪用できる命令をすべて挙げる ----
+_G = rb"\$_(?:GET|POST|REQUEST|COOKIE|SERVER|FILES)|\$GLOBALS|\$HTTP_RAW_POST_DATA|php://input"
+REVIEW_PHP = [
+    ("コードやコマンドの実行", rb"\b(?:eval|assert|create_function|system|exec|shell_exec|passthru|popen|proc_open|pcntl_exec|dl)\s*\(|\bnew\s+Reflection|(?<![\w'\"\\])`[^`\r\n]{1,200}`"),
+    ("変数を使った呼び出し", rb"\$\w+(?:\s*\[[^\]]*\]|->\w+)*\s*\(|\$\$\w|\$\{\s*['\"$]|\bnew\s+\$|::\s*\$\w+\s*\(|\)\s*\(\s*(?:\$|['\"])|\b(?:call_user_func|call_user_func_array|array_map|array_filter|array_walk|usort|uasort|uksort|register_shutdown_function|ob_start|forward_static_call|iterator_apply|preg_replace_callback)\s*\((?!\s*\))"),
+    ("外部からの入力", _G + rb"|\bextract\s*\(|\bparse_str\s*\(|\bfilter_input\s*\(|\bgetallheaders\s*\("),
+    ("文字列の復号や組み立て", rb"\b(?:base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|hex2bin|convert_uudecode|strrev|chr|pack|openssl_decrypt|unserialize|maybe_unserialize)\s*\(|(?:\\x[0-9a-f]{2}){4,}|(?:\\[0-7]{2,3}){4,}"),
+    ("ファイルの読み込み先が変わる", rb"\b(?:include|require)(?:_once)?\b(?!\s*\(?\s*(?:(?:__DIR__|dirname\s*\(\s*__FILE__\s*\)|ABSPATH|get_(?:template|stylesheet)_directory\s*\(\s*\)|get_(?:parent_)?theme_file_path\s*\()\s*\.?\s*)?['\"][\w./ -]+\.php['\"])"),
+    ("ファイルの書き込みや削除", rb"\b(?:file_put_contents|fopen|fwrite|fputs|unlink|rename|copy|move_uploaded_file|chmod|mkdir|rmdir|symlink|touch|WP_Filesystem|put_contents)\s*\("),
+    ("外部との通信", rb"\b(?:curl_\w+|wp_remote_\w+|wp_safe_remote_\w+|fsockopen|pfsockopen|stream_socket_client|stream_context_create|file_get_contents|readfile|gethostbyname|dns_get_record|mail|wp_mail|download_url)\s*\("),
+    ("ユーザーや権限の操作", rb"\b(?:wp_insert_user|wp_create_user|wp_update_user|wp_set_password|wp_set_auth_cookie|wp_set_current_user|add_role|set_role|add_cap|grant_super_admin|register_new_user)\b"),
+    ("DBや設定の書き換え", rb"\$wpdb\s*->\s*(?:query|insert|update|delete|replace)\b|\b(?:mysqli?_\w+|new\s+(?:PDO|mysqli))\b|\b(?:update_option|delete_option|update_site_option|activate_plugin|deactivate_plugins|wp_schedule_event|wp_schedule_single_event)\s*\("),
+    ("転送や表示の隠ぺい", rb"\bheader\s*\(|\bwp_redirect\s*\(|\berror_reporting\s*\(\s*0|\bset_time_limit\s*\(|\bignore_user_abort\s*\(|HTTP_REFERER|HTTP_USER_AGENT|@\s*(?:include|require|eval|ini_set)"),
+]
+REVIEW_JS = [
+    ("コードの実行や組み立て", rb"\beval\s*\(|\bnew\s+Function\b|\batob\s*\(|\bunescape\s*\(|fromCharCode|\bFunction\b|document\.write|set(?:Timeout|Interval)\s*\(\s*['\"]|(?:\\x[0-9a-f]{2}){4,}|\b_0x[0-9a-f]{3,}"),
+    ("名前を隠した呼び出し", rb"\]\s*\(|\b(?:window|self|top|globalThis|this|document)\s*\["),
+    ("スクリプトや枠の追加", rb"createElement\s*\(\s*['\"](?:script|iframe)|<script|<iframe|\.src\s*=|importScripts|\bimport\s*\("),
+    ("外部との通信や転送", rb"\bfetch\s*\(|XMLHttpRequest|sendBeacon|WebSocket|(?:window|document|top|self)\.location|location\s*(?:\.href)?\s*=[^=]|location\.(?:replace|assign)|https?:\\?/\\?/(?!www\.w3\.org)|['\"]//[\w-]+\."),
+    ("入力の読み取り", rb"document\.cookie|localStorage|addEventListener\s*\(\s*['\"](?:key\w+|submit|input)"),
+]
+REVIEW_ANY = [
+    ("タグに書かれたスクリプト", rb"<[a-z][^<>]{0,400}?\son(?:error|load|click|mouse\w+|focus|blur|toggle|begin|animation\w+|pointer\w+|key\w+|submit|change|input)\s*=|javascript\s*:"),
+    ("外部のCSSやCSS内の命令", rb"@import\s+(?:url\()?\s*['\"]?(?:https?:)?//|url\(\s*['\"]?(?:https?:)?//|\bexpression\s*\(|\bbehavior\s*:\s*url|-moz-binding"),
+    ("外部スクリプトや枠", rb"<script[^>]+src\s*=\s*['\"]?(?:https?:)?//|<iframe|<object\b|<embed\b"),
+    ("見えない文字", "[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069]".encode()),
+]
+# 表示のための命令だけの許可リスト。ここにない命令は、危険と分かっていなくてもすべて検査票に載せる
+SAFE_CALL = re.compile(r"""(?:
+  if|elseif|while|for|foreach|switch|catch|function|fn|match|return|echo|print|and|or|xor|not|array|list|isset|unset|empty|exit|die|use|static|include|include_once|require|require_once
+ |esc_\w+|sanitize_\w+|wp_kses\w*|absint|intval|floatval|boolval|strval|__|_e|_x|_ex|_n|_nx|_n_noop|number_format(?:_i18n)?|date_i18n|wp_date|gmdate|date|time|current_time|checked|selected|disabled
+ |the_\w+|have_posts|have_comments|is_\w+|has_\w+|in_the_loop|comments_open|pings_open|comments_template|comment_form|post_password_required|post_class|body_class|language_attributes|bloginfo|wp_title|single_\w+_title|post_type_archive_title
+ |get_(?:header|footer|sidebar|template_part|search_form|bloginfo|the_\w+|post|posts|pages|page|page_link|page_uri|post_\w+|permalink|theme_mod|theme_mods|theme_support|theme_file_\w+|parent_theme_file_\w+|template_directory\w*|stylesheet_\w+|template|stylesheet|option
+     |term|terms|term_\w+|category|categories|category_link|tag|tags|tag_link|tax\w*|queried_\w+|query_var|search_query|search_link|day_link|month_link|year_link|locale|avatar\w*|author_\w+|next_\w+|previous_\w+|adjacent_\w+|attachment_\w+|attached_\w+|comments_\w+|comment_\w+|field|sub_field|custom_\w+|nav_menu_\w+|registered_\w+|object_vars|class|template_directory_uri|self_link|site_icon_url|background_\w+)
+ |home_url|site_url|admin_url|network_home_url|content_url|includes_url|plugins_url|trailingslashit|untrailingslashit|add_query_arg|remove_query_arg|wp_login_url|wp_logout_url
+ |wp_head|wp_footer|wp_body_open|wp_enqueue_\w+|wp_register_(?:style|script)|wp_dequeue_\w+|wp_deregister_\w+|wp_localize_script|wp_add_inline_\w+|wp_style_add_data|wp_script_add_data|wp_script_is|wp_style_is|wp_set_script_translations|add_editor_style
+ |add_theme_support|remove_theme_support|add_post_type_support|add_image_size|set_post_thumbnail_size|register_nav_menus?|register_sidebar|dynamic_sidebar|wp_nav_menu|wp_page_menu|wp_list_\w+|wp_link_pages|wp_tag_cloud|load_(?:child_)?theme_textdomain|register_block_\w+|register_default_headers|register_post_type|register_taxonomy
+ |add_action|add_filter|remove_action|remove_filter|do_action|apply_filters|did_action|doing_action|current_filter|add_shortcode|do_shortcode|shortcode_atts|do_blocks|parse_blocks|render_block|setup_postdata
+ |paginate_\w+|posts_nav_link|previous_\w+|next_\w+|edit_\w+_link|human_time_diff|wp_get_\w+|wp_reset_\w+|wp_trim_\w+|wp_strip_all_tags|wp_parse_args|wp_unslash|wp_json_encode|wp_list_pluck|wp_is_\w+|wpautop|wptexturize|convert_\w+|rewind_posts|query_posts|locate_template|current_user_can|post_type_\w+|taxonomy_exists|term_exists|username_exists
+ |function_exists|class_exists|method_exists|defined|define|constant|version_compare|count|sizeof|in_array|array_(?:key_exists|keys|values|merge|merge_recursive|replace|slice|splice|shift|unshift|pop|push|unique|reverse|search|sum|combine|fill|fill_keys|flip|diff\w*|intersect\w*|chunk|column|pad|rand|key_first|key_last|is_list)
+ |sort|rsort|ksort|krsort|asort|arsort|shuffle|range|compact|current|key|next|prev|reset|end|implode|explode|join|sprintf|printf|vsprintf|vprintf|number_format|str_replace|str_ireplace|str_repeat|str_pad|str_contains|str_starts_with|str_ends_with|str_word_count|strlen|substr|substr_count|trim|ltrim|rtrim|strpos|stripos|strrpos|strstr|stristr|strcmp|strcasecmp|strtolower|strtoupper|ucfirst|lcfirst|ucwords|nl2br|htmlspecialchars|html_entity_decode|strip_tags|addslashes|stripslashes|wordwrap|urlencode|rawurlencode|http_build_query|parse_url|json_encode|json_decode|md5|uniqid
+ |mb_(?:strlen|substr|strpos|strtolower|strtoupper|strimwidth|strwidth|internal_encoding)|preg_(?:match|match_all|split|quote|replace)|round|floor|ceil|min|max|abs|rand|mt_rand|wp_rand|fmod|pow|sqrt|gettype|settype|var_export|print_r|strtotime|mktime|checkdate|getdate|mysql2date|dirname|basename|pathinfo|file_exists|filemtime|spl_object_id|func_get_args|parent|self
+)$""", re.X | re.I)
+SAFE_CLASS = re.compile(r"^(?:self|static|parent|WP_Query|WP_Error|WP_Term_Query|WP_Comment_Query|WP_Theme_JSON\w*|WP_HTML_Tag_Processor|WP_HTML_Processor|WP_Customize_\w+|WP_Block_\w+|WP_Widget\w*|Walker\w*|stdClass|ArrayIterator|Date(?:Time\w*|Interval|Period)|Exception|InvalidArgumentException|Closure)$", re.I)
+SECRET_HOOK = re.compile(rb"['\"](?:authenticate|wp_authenticate\w*|determine_current_user|check_password|user_has_cap|map_meta_cap|wp_login\w*|login_\w+|set_current_user|pre_option_\w+|option_active_plugins|all_plugins|pre_user_query|views_users|users_list_\w+|xmlrpc_\w+|rest_api_init|rest_authentication_errors|wp_ajax_\w+|admin_post_\w+|cron_schedules|template_redirect|pre_get_posts|posts_\w+|the_content\w*|robots_txt|wp_mail\w*|plugins_loaded|muplugins_loaded|shutdown|template_include)['\"]", re.I)
+DANGER_WORD = re.compile(rb"['\"]\\?(?:assert|system|exec|shell_exec|passthru|eval|popen|proc_open|create_function|base64_decode|gzinflate|str_rot13|phpinfo|auto_prepend_file|auto_append_file)['\"]", re.I)
+
+REVIEW_PHP, REVIEW_JS = ([(n, re.compile(x, re.I)) for n, x in v] for v in (REVIEW_PHP, REVIEW_JS))
+REVIEW_ANY = [(n, re.compile(x.decode(), re.I)) for n, x in REVIEW_ANY]
+SPAM = re.compile(
+    r"\b(?:viagra|cialis|levitra|tramadol|payday loans?|online casino|casino bonus|slot gacor|judi online|togel|porn(?:hub)?|escort service|replica (?:watch|handbag|rolex)\w*|louis vuitton outlet|cheap nfl jerseys)\b"
+    r"|オンラインカジノ|ブックメーカー.{0,6}入金|バイアグラ|シアリス|レビトラ|スーパーコピー|ブランドコピー|コピー時計|N級品|偽ブランド|出会い系|アダルト動画|無修正|即日融資|闇金|副業で月収", re.I)
+URL_HOST = re.compile(r"(?:https?:)?\\?/\\?/((?:[a-z0-9-]+\.)+[a-z]{2,24})(?=[/:\"'\\\s?#)<]|$)", re.I)
+COMMON_HOST = re.compile(r"(?:^|\.)(?:w3\.org|wordpress\.org|wordpress\.com|gmpg\.org|schema\.org|gnu\.org|php\.net|mozilla\.org|example\.(?:com|org|net))$", re.I)
+CODE_EXT = (".php", ".phtml", ".inc", ".js", ".mjs", ".html", ".htm", ".css", ".json", ".svg", ".twig", ".txt", ".md", ".xml")
+
+
+def php_code(data):
+    """PHPのコメントだけを同じ行数の空白に置き換える。文字列の中は残す。"""
+    rx = re.compile(rb"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|/\*.*?\*/|//[^\r\n]*?(?=\?>|[\r\n]|$)|#(?!\[)[^\r\n]*?(?=\?>|[\r\n]|$)", re.S)
+
+    def sub(tag):
+        body = rx.sub(lambda m: m.group() if m.group()[:1] in b"'\"" else b"\n" * m.group().count(b"\n"), tag.group())
+        return body
+    return re.sub(rb"<\?(?:php|=)?.*?(?:\?>|\Z)", sub, data, flags=re.S | re.I)
+
+
+def php_only(data):
+    return re.sub(rb"(\A|\?>).*?(<\?(?:php|=)?|\Z)", lambda m: b"\n" * m.group().count(b"\n") + b" ", data, flags=re.S | re.I)
+
+
+def blank_strings(code):
+    return re.sub(rb"<<<\s*(['\"]?)(\w+)\1\r?\n.*?\n\s*\2\b|'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"",
+                  lambda m: b"''" + b"\n" * m.group().count(b"\n"), code, flags=re.S)
+
+
+def review_calls(code, own):
+    """許可リストにもテーマ自身の定義にもない関数・クラスの利用。"""
+    src, out = blank_strings(code), []
+    for m in re.finditer(rb"(?<![\w$>:])(\\?[A-Za-z_][\w\\]*)\s*\(", src):
+        name = m.group(1).decode().rsplit("\\", 1)[-1]
+        before = src[max(0, m.start() - 14):m.start()].rstrip()
+        if before.endswith((b"->", b"::", b"function", b"new", b"#[")) or name.lower() in own or SAFE_CALL.match(name):
+            continue
+        out.append((src.count(b"\n", 0, m.start()) + 1, "許可リストにない命令", name + "("))
+    for m in re.finditer(rb"\bnew\s+(\\?[A-Za-z_][\w\\]*)|(?<![\w$])(\\?[A-Za-z_][\w\\]*)\s*::\s*\w+\s*\(", src):
+        name = (m.group(1) or m.group(2)).decode().rsplit("\\", 1)[-1]
+        if name.lower() not in own and name.lower() != "class" and not SAFE_CLASS.match(name):
+            out.append((src.count(b"\n", 0, m.start()) + 1, "許可リストにないクラス", clean(m.group())))
+    return out
+
+
+def defined_names(code):
+    return {x.decode().lower() for x in re.findall(rb"\b(?:function\s+&?\s*|class\s+|interface\s+|trait\s+)([A-Za-z_]\w*)", blank_strings(code))}
+
+
+def review_file(name, data, own=frozenset()):
+    """[(行番号, 理由, 該当部分)]"""
+    out, low = [], name.lower()
+    is_php = bool(PHP_EXT.search(low)) or bool(PHP_TAG.search(data))
+
+    def hits(rules, src, show):
+        for why, rx in rules:
+            last = 0
+            for m in rx.finditer(src):
+                raw = m.group()
+                line = src.count("\n" if isinstance(src, str) else b"\n", 0, m.start()) + 1
+                if line != last:
+                    out.append((line, why, clean(src[max(0, m.start() - 15):m.end() + 50] if show else raw, 110)))
+                last = line
+    if is_php:
+        code = php_only(php_code(data))
+        hits(REVIEW_PHP, code, True)
+        hits([("危険な命令の名前を文字列で持つ", DANGER_WORD), ("動作に割り込む登録", SECRET_HOOK)], code, True)
+        listed = {(n, e) for n, _, e in out}
+        out += [x for x in review_calls(code, own) if not any(n == x[0] and x[2].rstrip("(") in e for n, e in listed)]
+    if low.endswith((".js", ".mjs")):
+        hits(REVIEW_JS, data, True)
+    elif b"<script" in data.lower():
+        for m in re.finditer(rb"<script[^>]*>(.*?)</script>", data, re.S | re.I):
+            base = data.count(b"\n", 0, m.start(1))
+            n = len(out)
+            hits(REVIEW_JS, m.group(1), True)
+            out[n:] = [(x + base, w, e) for x, w, e in out[n:]]
+    text = data.decode("utf-8", "replace")
+    if not low.endswith((".txt", ".md")):
+        seen = set()
+        for m in URL_HOST.finditer(text if not is_php else php_code(data).decode("utf-8", "replace")):
+            h = m.group(1).lower()
+            if h not in seen and not COMMON_HOST.search(h):
+                seen.add(h)
+                out.append((m.string.count("\n", 0, m.start()) + 1, "外部の接続先", h))
+    hits(REVIEW_ANY, text, True)
+    hits([("スパムによくある言葉", SPAM)], text, True)
+    if low.endswith(".svg"):
+        hits([("画像の中のスクリプト", re.compile(rb"<script|\bon\w+\s*=|javascript:|<foreignObject", re.I))], data, True)
+    if not low.endswith((".json", ".svg", ".min.js", ".min.css", ".css", ".txt", ".md")):
+        for i, l in enumerate(data.split(b"\n"), 1):
+            if len(l) > 3000:
+                out.append((i, "異常に長い行", "%d 文字" % len(l)))
+    return sorted(set(out))
+
+
+def review_theme(base, rep):
+    ok, look, other, own = [], [], [], set()
+    files = list(walk(base, rep))
+    for rel, p in files:
+        if PHP_EXT.search(rel):
+            own |= defined_names(php_only(php_code(read_file(p, rel, rep) or b"")))
+    # テーマが危険な命令と同じ名前を定義していても、許可はしない
+    own = {n for n in own if not DANGER_WORD.search(("'%s'" % n).encode())}
+    for rel, p in files:
+        if not rel.lower().endswith(CODE_EXT):
+            data = read_file(p, rel, rep) or b""
+            ext = rel.rsplit(".", 1)[-1].lower()
+            sane = (MEDIA_EXT.search(rel) or ext in ("woff", "woff2", "ttf", "otf", "eot", "mo", "po", "pot")) and not PHP_TAG.search(data)
+            (ok if sane else other).append(rel)
+            continue
+        data = read_file(p, rel, rep)
+        if data is None or len(data) == READ_LIMIT:
+            other.append(rel)
+            continue
+        h = review_file(rel, data, own)
+        look.append((rel, digest(p, "sha256"), h)) if h else ok.append(rel)
+    return ok, look, other
+
+
+def review_markdown(title, res):
+    esc = lambda x: re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", x)
+    ok, look, other = res
+    out = ["# 検査票: " + esc(title), "", "このテーマは公式と照合できません。使い続ける場合は、下の行を**すべて人が読んで**から持ち込みます。",
+           "表示用と分かっている命令以外をすべて挙げているので、大半は正常な使い方です。作った人の原本があれば、読む前に差分を取るほうが確実です。", "",
+           "| 区分 | ファイル数 |", "|---|---|", "| 挙げるものがなかった(安全の保証ではない。ざっと目を通す) | %d |" % len(ok), "| 読む必要がある | %d(計 %d 行) |" % (len(look), sum(len(h) for _, _, h in look)),
+           "| 種類が分からない(原則持ち込まない) | %d |" % len(other), "", "確認した人:            日付:            ", ""]
+    for rel, sha, h in sorted(look, key=lambda x: (-len({w for _, w, _ in x[2]}), x[0])):
+        out += ["## " + esc(rel), "", "sha256: `%s`" % sha, "", "| 確認 | 行 | 理由 | 該当部分 |", "|---|---|---|---|"]
+        out += ["| ☐ | %d | %s | %s |" % (n, w, esc(e)) for n, w, e in h] + [""]
+    for t, v in (("種類が分からないファイル", other), ("挙げるものがなかったファイル", ok)):
+        out += ["## " + t, ""] + (["- " + esc(clean(x, 300)) for x in v] or ["なし"]) + [""]
+    return "\n".join(out)
+
+
+def reinstall_markdown(rows):
+    esc = lambda x: re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", clean(x))
+    good = [x[0] for x in rows if x[3] == "公式から入れ直す"]
+    out = ["# プラグインの入れ直し一覧", "", "旧サーバーからは**名前だけ**を使い、ファイルは持ち込みません。", "",
+           "| フォルダ名 | 名前 | 旧サーバーの版 | 扱い | 補足 |", "|---|---|---|---|---|"] + ["| %s | %s | %s | %s | %s |" % tuple(map(esc, x)) for x in rows]
+    if good:
+        out += ["", "## 新しい環境で実行するコマンド", "", "入れるだけで、有効化は1つずつ動作を見ながら行います。使っていないものは消してから実行してください。", "",
+                "```bash"] + ["wp plugin install %s" % g for g in good] + ["```"]
+    return "\n".join(out) + "\n"
+
+
+AREAS = ("本体", "プラグイン", "テーマ", "画像置き場", "サーバー設定", "DBと管理者", "ランサムウェア", "既知のマルウェア", "その他")
+
+
+def area_of(f):
+    c, w = f["category"], f["where"]
+    if c in ("脅迫文", "暗号化の疑い"):
+        return "ランサムウェア"
+    if c == "既知のマルウェア":
+        return c
+    if c.startswith("DB") or c in ("管理者", "登録設定", "定期処理", "隠しリンク", "有効なプラグイン", "スパムによくある言葉"):
+        return "DBと管理者"
+    if c == "設定ファイル":
+        return "サーバー設定"
+    if w.startswith(("wp-content/plugins/", "wp-content/mu-plugins/")):
+        return "プラグイン"
+    if w.startswith("wp-content/themes/"):
+        return "テーマ"
+    if w.startswith("wp-content/uploads/"):
+        return "画像置き場"
+    return "本体" if c.startswith("本体") or w.startswith(("wp-admin/", "wp-includes/")) else "その他"
+
+
+def clean(text, limit=160):
+    """報告書へ載せる前に制御文字を落とし、長さを切る。"""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+", " ", text).strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def mask_email(v):
+    name, at, dom = v.partition("@")
+    return (name[:2] + "***@" + dom) if at else v
+
+
+class Report:
+    def __init__(self, title, target):
+        self.title, self.target = title, str(target)
+        self.findings, self.gaps, self.facts, self.contacted = [], [], [], []
+        self.reinstall, self.reviews = [], {}  # プラグインの入れ直し一覧 / テーマの検査票
+        self.checked, self.encrypted = set(), []  # 実際に検査した領域 / 暗号化されたように見えるファイル
+
+    def add(self, sev, category, where, message, evidence=""):
+        self.findings.append({"severity": sev, "category": category, "where": clean(str(where), 300),
+                              "message": clean(message, 300), "evidence": clean(evidence)})
+
+    def gap(self, message):
+        self.gaps.append(clean(message, 300))
+
+    def fact(self, key, value):
+        self.facts.append((key, clean(str(value), 400)))
+
+    def counts(self):
+        c = Counter(f["severity"] for f in self.findings)
+        return {s: c.get(s, 0) for s in SEV}
+
+    def exit_code(self):
+        c = self.counts()
+        return 1 if c["HIGH"] or c["MEDIUM"] else 2 if self.gaps else 0
+
+    def verdict(self):
+        c = self.counts()
+        if c["HIGH"]:
+            return "要対応の検出あり"
+        if c["MEDIUM"]:
+            return "人による確認が必要な検出あり"
+        return "検出なし(未検査の項目あり)" if self.gaps else "検査した範囲では検出なし"
+
+    def areas(self):
+        """領域ごとの結論。検査していない領域を「検出なし」と書かない。"""
+        if not self.checked:
+            return {}
+        worst = {}
+        for f in self.findings:
+            a = area_of(f)
+            worst[a] = min(worst.get(a, 9), SEV[f["severity"]])
+        text = {0: "痕跡の疑いあり", 1: "要確認"}
+        return {a: text.get(worst.get(a), "検出なし" if a in self.checked or a in worst else "検査していない")
+                for a in AREAS if a != "その他" or a in worst}
+
+    def as_dict(self):
+        return {"tool": "cleanmig", "version": VERSION, "title": self.title, "target": self.target,
+                "created_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                "verdict": self.verdict(), "counts": self.counts(), "areas": self.areas(), "facts": dict(self.facts),
+                "contacted_urls": self.contacted, "not_checked": self.gaps, "findings": sorted(self.findings, key=lambda f: SEV[f["severity"]])}
+
+    def markdown(self):
+        esc = lambda s: re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", s)
+        d = self.as_dict()
+        out = ["# " + self.title, "", "**判定: %s**" % d["verdict"], "",
+               "検出がないことは、安全であることの保証ではありません。", "",
+               "| 重要度 | 件数 |", "|---|---|"] + ["| %s | %d |" % kv for kv in d["counts"].items()]
+        if d["areas"]:
+            out += ["", "## 領域ごとの結論", "", "| 領域 | 結論 |", "|---|---|"] + ["| %s | %s |" % x for x in d["areas"].items()]
+        out += ["", "## 対象", "", "- 作成日時: " + d["created_at"], "- 対象: " + esc(self.target)]
+        out += ["- %s: %s" % (esc(k), esc(v)) for k, v in self.facts]
+        out += ["", "## このツールが接続した先", "", "送ったのは下のURLだけです。サイトのファイルやDBの中身は送っていません。", ""]
+        out += ["- " + esc(u) for u in self.contacted] or ["- なし(通信していません)"]
+        out += ["", "## 検査できなかった項目", ""] + (["- " + esc(g) for g in self.gaps] or ["- なし"])
+        out += ["", "## 検出", ""]
+        for s in SEV:
+            rows = [f for f in d["findings"] if f["severity"] == s]
+            if rows:
+                out += ["### %s(%d件)" % (s, len(rows)), "", "| 種別 | 場所 | 内容 | 手がかり |", "|---|---|---|---|"]
+                out += ["| %s | %s | %s | %s |" % tuple(esc(f[k]) for k in ("category", "where", "message", "evidence")) for f in rows]
+                out.append("")
+        if not self.findings:
+            out.append("なし")
+        return "\n".join(out) + "\n"
+
+
+# ---------------------------------------------------------------- files
+
+def walk(root, rep):
+    """リンクをたどらずに通常ファイルだけを返す。"""
+    def onerror(e):
+        rep.gap("読めないフォルダ: %s" % os.path.relpath(e.filename, root))
+    for base, dirs, files in os.walk(root, onerror=onerror, followlinks=False):
+        dirs.sort()
+        for d in list(dirs):
+            p = Path(base, d)
+            if p.is_symlink():
+                dirs.remove(d)
+                rep.add("MEDIUM", "リンク", p.relative_to(root).as_posix(), "フォルダへのシンボリックリンク(先は検査しない)", os.readlink(p))
+        for f in sorted(files):
+            p = Path(base, f)
+            rel = p.relative_to(root).as_posix()
+            if p.is_symlink():
+                rep.add("MEDIUM", "リンク", rel, "シンボリックリンク(先は検査しない)", os.readlink(p))
+            elif p.is_file():
+                yield rel, p
+            else:
+                rep.gap("通常ファイルではないため未検査: " + rel)
+
+
+def read_file(p, rel, rep):
+    try:
+        with open(p, "rb") as fh:
+            data = fh.read(READ_LIMIT + 1)
+    except OSError as e:
+        rep.gap("読めないファイル: %s (%s)" % (rel, e.strerror))
+        return None
+    if len(data) > READ_LIMIT:
+        rep.gap("8MiBを超えるため先頭だけを検査: " + rel)
+        data = data[:READ_LIMIT]
+    return data
+
+
+def digest(p, algo):
+    h = hashlib.new(algo)
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def around(data, m):
+    return data[max(0, m.start() - 10):m.end() + 60]
+
+
+def check_php(rel, data, rep):
+    hit = False
+    for rx, msg in STRONG_PHP:
+        m = rx.search(data)
+        if m:
+            rep.add("HIGH", "不審なPHP", "%s:%d" % (rel, data.count(b"\n", 0, m.start()) + 1), msg, around(data, m))
+            hit = True
+    if not hit:
+        for rx, msg in WEAK_PHP:
+            m = rx.search(data)
+            if m:
+                rep.add("MEDIUM", "要確認のPHP", "%s:%d" % (rel, data.count(b"\n", 0, m.start()) + 1), msg, around(data, m))
+                hit = True
+                break
+    return hit
+
+
+def check_js(rel, data, rep, category="不審なJavaScript"):
+    for rx, msg in JS_BAD:
+        m = rx.search(data)
+        if m:
+            rep.add("HIGH", category, rel, msg, around(data, m))
+
+
+def check_config_file(rel, data, rep):
+    name = rel.rsplit("/", 1)[-1].lower()
+    m = re.search(rb"auto_(?:prepend|append)_file[^\r\n]*", data, re.I)
+    if m and name in (".htaccess", ".user.ini", "php.ini"):
+        rep.add("HIGH", "設定ファイル", rel, "すべてのPHPに別ファイルを読み込ませる設定(正規のWAF製品でも使う)", m.group())
+    if name == ".htaccess":
+        m = re.search(rb"(?:AddHandler|AddType|SetHandler)[^\r\n]*php[^\r\n]*", data, re.I)
+        if m:
+            in_up = "/uploads/" in "/" + rel
+            rep.add("HIGH" if in_up else "INFO", "設定ファイル", rel, "拡張子とPHP実行の対応を変える設定", m.group())
+        m = re.search(rb"Rewrite(?:Cond|Rule)[^\r\n]*(?:HTTP_REFERER|HTTP_USER_AGENT)[^\r\n]*(?:google|yahoo|bing)[^\r\n]*", data, re.I)
+        if m:
+            rep.add("HIGH", "設定ファイル", rel, "検索エンジン経由の訪問者だけを振り分ける設定", m.group())
+
+
+class Checksums:
+    """WordPress.org の公式チェックサム。取得したものは cache に残す。"""
+
+    def __init__(self, cache=None, offline=False):
+        self.cache, self.offline = Path(cache) if cache else None, offline
+        self.contacted = []  # 実際に接続したURL。レポートにそのまま載せる
+
+    def _get(self, key, url):
+        f = self.cache / (key + ".json") if self.cache else None
+        if f and f.is_file():
+            return json.loads(f.read_text("utf-8"))
+        if self.offline:
+            return None
+        self.contacted.append(url)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as r:
+                data = json.loads(r.read())
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        if f:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(data), "utf-8")
+        return data
+
+    def core(self, version, locale):
+        q = urllib.parse.urlencode({"version": version, "locale": locale})
+        d = self._get("core-%s-%s" % (version, locale), "https://api.wordpress.org/core/checksums/1.0/?" + q)
+        c = (d or {}).get("checksums")
+        return c if isinstance(c, dict) and c else None
+
+    def plugin_status(self, slug):
+        """公式ディレクトリでの扱い。{"closed": bool, "reason": str, "version": str} または None。"""
+        if not SLUG.match(slug) or ".." in slug:
+            return None
+        f = self.cache / ("status-%s.json" % slug) if self.cache else None
+        if self.offline:
+            return json.loads(f.read_text("utf-8")) if f and f.is_file() else None
+        q = urllib.parse.urlencode({"action": "plugin_information", "request[slug]": slug, "request[fields][sections]": 0,
+                                    "request[fields][versions]": 0, "request[fields][reviews]": 0})
+        url = "https://api.wordpress.org/plugins/info/1.2/?" + q
+        self.contacted.append(url)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=30) as r:
+                d = json.loads(r.read())
+        except urllib.error.HTTPError as e:  # 配布停止は404と一緒に理由が返る
+            try:
+                d = json.loads(e.read())
+            except ValueError:
+                return None
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
+        if not isinstance(d, dict):
+            return None
+        st = {"closed": bool(d.get("closed")), "reason": str(d.get("reason") or ""), "text": str(d.get("reason_text") or "理由の記載なし"),
+              "version": str(d.get("version") or "")}
+        if f:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(st), "utf-8")
+        return st
+
+    def theme(self, slug, version):
+        """テーマにはチェックサムの配布がないので、公式のzipを取り、展開せずにハッシュだけを取る。"""
+        if not (SLUG.match(slug) and SLUG.match(version)) or ".." in slug + version:
+            return None
+        f = self.cache / ("theme-%s-%s.json" % (slug, version)) if self.cache else None
+        if f and f.is_file():
+            return json.loads(f.read_text("utf-8")).get("files")
+        if self.offline:
+            return None
+        url = "https://downloads.wordpress.org/theme/%s.%s.zip" % (slug, version)
+        self.contacted.append(url)
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=60) as r:
+                raw = r.read(ZIP_LIMIT + 1)
+            if len(raw) > ZIP_LIMIT:
+                return None
+            files = {}
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                if sum(i.file_size for i in z.infolist()) > 10 * ZIP_LIMIT:
+                    return None
+                for i in z.infolist():
+                    if not i.is_dir() and i.filename.startswith(slug + "/"):
+                        files[i.filename[len(slug) + 1:]] = {"sha256": hashlib.sha256(z.read(i)).hexdigest()}
+        except (urllib.error.URLError, OSError, ValueError, zipfile.BadZipFile):
+            return None
+        if f and files:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"files": files}), "utf-8")
+        return files or None
+
+    def plugin(self, slug, version):
+        if not (SLUG.match(slug) and SLUG.match(version)) or ".." in slug + version:
+            return None
+        d = self._get("plugin-%s-%s" % (slug, version),
+                      "https://downloads.wordpress.org/plugin-checksums/%s/%s.json" % (slug, version))
+        c = (d or {}).get("files")
+        return c if isinstance(c, dict) and c else None
+
+
+def header(data, name):
+    m = re.search(rb"^[ \t/*#@]*" + name + rb":([^\r\n]*)", data[:8192], re.I | re.M)
+    return clean(m.group(1).split(b"*/")[0], 80) if m else ""
+
+
+def plugin_index(root):
+    """{フォルダ名またはファイル名: (名称, 版, 主ファイル)}"""
+    found, base = {}, root / "wp-content/plugins"
+    if not base.is_dir() or base.is_symlink():
+        return found
+    for e in sorted(base.iterdir()):
+        if e.is_symlink():
+            continue
+        files = sorted(e.glob("*.php")) if e.is_dir() else [e] if e.suffix == ".php" else []
+        for f in files:
+            if f.is_symlink() or not f.is_file():
+                continue
+            try:
+                with open(f, "rb") as fh:
+                    head = fh.read(8192)
+            except OSError:
+                continue
+            if header(head, b"Plugin Name"):
+                found[e.name] = (header(head, b"Plugin Name"), header(head, b"Version"), f.relative_to(base).as_posix())
+                break
+    return found
+
+
+def scan_wordpress(root, rep, sums, review_also=()):
+    vtext = (root / "wp-includes/version.php").read_bytes()[:READ_LIMIT]
+    get = lambda n: (re.search(rb"\$" + n + rb"\s*=\s*['\"]([\w.+-]{1,40})['\"]", vtext) or [None, b""])[1].decode()
+    version, locale = get(b"wp_version"), get(b"wp_local_package") or "en_US"
+    rep.fact("WordPress", "%s (%s)" % (version or "不明", locale))
+    core = sums.core(version, locale) if version else None
+    if core is None:
+        rep.gap("本体のチェックサムを取得できず、改変の有無を照合していない(版 %s)" % (version or "不明"))
+    verified, seen_core = set(), set()
+
+    plugins, pfiles = plugin_index(root), {}
+    for folder, (name, ver, _main) in plugins.items():
+        st = sums.plugin_status(folder) if (root / "wp-content/plugins" / folder).is_dir() else None
+        if st and st["closed"]:
+            rep.add("HIGH" if "security" in st["reason"] else "MEDIUM", "配布停止のプラグイン", "wp-content/plugins/" + folder,
+                    "公式が配布を止めている。入れ直さず代わりを探す", st["text"])
+        elif st and st["version"] and ver and st["version"] != ver:
+            rep.add("INFO", "古いプラグイン", "wp-content/plugins/" + folder, "公式の最新版と版が違う", "%s → %s" % (ver, st["version"]))
+        is_dir = (root / "wp-content/plugins" / folder).is_dir()
+        if folder != "hello.php":
+            rep.reinstall.append((folder, name, ver) + (
+                ("代わりを探す", "公式が配布停止: " + st["text"]) if st and st["closed"]
+                else ("公式から入れ直す", "最新版 " + st["version"]) if st and st["version"]
+                else ("状態を確認する", "公式に問い合わせていない(--offline)") if sums.offline
+                else ("購入元か制作者の原本から入れる", "公式ディレクトリにない" if is_dir else "単体ファイルのプラグイン")))
+        files = sums.plugin(folder, ver) if ver and (root / "wp-content/plugins" / folder).is_dir() else None
+        alone = root / "wp-content/plugins" / folder
+        if files is None and core and alone.is_file() and digest(alone, "md5") == core.get("wp-content/plugins/" + folder):
+            continue  # 本体同梱の単体プラグイン(hello.php)
+        if files is None:
+            rep.gap("プラグインを公式と照合できない(有償・独自・配布終了など): %s %s" % (folder, ver))
+            rep.add("MEDIUM", "照合できないコード", "wp-content/plugins/" + folder, UNVERIFIED, ver)
+        else:
+            pfiles[folder] = files
+    rep.fact("プラグイン", "%d個(うち公式と照合 %d個)" % (len(plugins), len(pfiles)))
+    themes = sorted(p.name for p in (root / "wp-content/themes").glob("*") if p.is_dir()) if (root / "wp-content/themes").is_dir() else []
+    rep.fact("テーマ", ", ".join(themes) or "なし")
+    tfiles = {}
+    for t in themes:
+        css = root / "wp-content/themes" / t / "style.css"
+        head = css.read_bytes()[:8192] if css.is_file() and not css.is_symlink() else b""
+        ver = header(head, b"Version")
+        # 本体に同梱のテーマは、版が同じなら本体のチェックサムで照合できる
+        pre = "wp-content/themes/%s/" % t
+        bundled = {k[len(pre):]: {"md5": v} for k, v in (core or {}).items() if k.startswith(pre)}
+        if bundled and hashlib.md5(css.read_bytes()).hexdigest() == bundled.get("style.css", {}).get("md5"):
+            tfiles[t] = bundled
+            continue
+        files = sums.theme(t, ver) if ver else None
+        if files is None:
+            rep.gap("テーマを公式と照合できない(有償・独自・子テーマなど): %s %s" % (t, ver))
+            rep.reviews[t] = review_theme(root / "wp-content/themes" / t, rep)
+            rep.add("MEDIUM", "照合できないコード", "wp-content/themes/" + t, "公式と照合できない。原本から入れ直すか、検査票 review-%s.md の全行を人が確認してから使う" % t,
+                    "読む必要のあるファイル %d 個" % len(rep.reviews[t][1]))
+        else:
+            tfiles[t] = files
+
+    total = 0
+    for rel, p in walk(root, rep):
+        total += 1
+        parts, is_verified = rel.split("/"), False
+        try:
+            if not rel.startswith("wp-content/") and core is not None:
+                if rel in core:
+                    seen_core.add(rel)
+                    is_verified = digest(p, "md5") == core[rel]
+                    if not is_verified:
+                        sev = "INFO" if rel in ("readme.html", "license.txt") else "HIGH"
+                        rep.add(sev, "本体の改変", rel, "公式配布物と内容が異なる")
+                elif parts[0] in ("wp-admin", "wp-includes"):
+                    rep.add("HIGH", "本体に余分なファイル", rel, "公式配布物に存在しないファイル")
+                elif PHP_EXT.search(parts[-1]) and rel != "wp-config.php":
+                    rep.add("MEDIUM", "本体に余分なファイル", rel, "公式配布物にないPHP(用途の確認が必要)")
+            elif len(parts) > 3 and parts[0] == "wp-content" and parts[2] in {"plugins": pfiles, "themes": tfiles}.get(parts[1], {}):
+                kind = "プラグイン" if parts[1] == "plugins" else "テーマ"
+                want, sub = (pfiles if parts[1] == "plugins" else tfiles)[parts[2]], "/".join(parts[3:])
+                if sub in want:
+                    w = want[sub]
+                    algo = "sha256" if "sha256" in w else "md5"
+                    ok = w[algo] if isinstance(w[algo], list) else [w[algo]]
+                    is_verified = digest(p, algo) in ok
+                    if not is_verified:
+                        sev = "INFO" if sub.lower() in ("readme.txt", "readme.md", "changelog.txt") else "HIGH"
+                        rep.add(sev, kind + "の改変", rel, "公式配布物と内容が異なる")
+                else:
+                    rep.add("HIGH" if PHP_EXT.search(parts[-1]) else "MEDIUM", kind + "に余分なファイル", rel, "公式配布物に存在しないファイル")
+        except OSError as e:
+            rep.gap("読めないファイル: %s (%s)" % (rel, e.strerror))
+            continue
+        if not is_verified and core is not None and rel.startswith("wp-content/") and rel in core:
+            is_verified = digest(p, "md5") == core[rel]  # 同梱テーマ等。版が違うだけのことがあるので不一致は検出にしない
+        if is_verified:
+            verified.add(rel)
+            continue
+        scan_content(rel, p, rep, wordpress=True)
+
+    if core is not None:
+        for rel in sorted(k for k in core if not k.startswith("wp-content/") and k not in seen_core):
+            if rel not in ("readme.html", "license.txt", "wp-config-sample.php"):
+                rep.add("MEDIUM", "本体の欠落", rel, "公式配布物にあるファイルがない")
+    rep.fact("ファイル", "%d個(うち公式と一致 %d個)" % (total, len(verified)))
+    for t in review_also:
+        if t in themes and t not in rep.reviews:
+            rep.reviews[t] = review_theme(root / "wp-content/themes" / t, rep)
+    summarize_ransom(rep)
+    rep.checked |= {"プラグイン", "テーマ", "画像置き場", "サーバー設定"} | ({"本体"} if core is not None else set())
+    return plugins
+
+
+def scan_content(rel, p, rep, wordpress):
+    name = rel.rsplit("/", 1)[-1]
+    data = read_file(p, rel, rep)
+    if data is None:
+        return
+    check_ransom(rel, data, rep)
+    in_up = rel.startswith("wp-content/uploads/")
+    is_php = bool(PHP_EXT.search(name))
+    tag = PHP_TAG.search(data)
+    if in_up and is_php:
+        silent = re.sub(rb"<\?php|\?>|//[^\r\n]*|/\*.*?\*/|\s+", b"", data, flags=re.S) == b""
+        rep.add("INFO" if silent and name == "index.php" else "HIGH", "uploads内のPHP", rel,
+                "中身のないindex.php" if silent and name == "index.php" else "画像置き場に実行できるファイルがある")
+    elif in_up and name.lower() == ".htaccess":
+        out = re.search(rb"(?:Rewrite(?:Rule|Cond)|Redirect\w*)[^\r\n]*https?://[^\r\n]*", data, re.I)
+        rep.add("HIGH" if out else "MEDIUM", "uploads内の設定", rel, "別サイトへ転送する設定" if out else "画像置き場の設定ファイル(新環境へ持ち込まない)", out.group() if out else "")
+    elif in_up and name.lower().endswith((".svg", ".svgz")):
+        act = re.search(rb"<script|\bon\w+\s*=|javascript:|<foreignObject", data, re.I)
+        rep.add("HIGH" if act else "INFO", "SVG", rel, "画像の中にスクリプトがある" if act else "SVG(中身を見て必要なものだけ移す)", around(data, act) if act else "")
+    elif in_up and not MEDIA_EXT.search(name) and not name.lower().endswith((".html", ".json")):
+        rep.add("MEDIUM", "uploads内のその他", rel, "画像・文書以外のファイル(新環境へ持ち込まない)")
+    if tag and not is_php and not name.lower().endswith((".txt", ".md", ".html", ".htm", ".js", ".css", ".json", ".xml", ".po", ".pot", ".stub", ".tpl")):
+        media = re.search(r"\.(jpe?g|png|gif|webp|avif|bmp|ico|svg|woff2?|ttf|otf|eot|pdf|mp[34]|zip|gz|dat|bin)$", name, re.I)
+        rep.add("HIGH" if media or in_up else "MEDIUM", "偽装ファイル", rel, "PHP以外の拡張子のファイルにPHPコードがある", around(data, tag))
+    if is_php or tag:
+        check_php(rel, data, rep)
+    if name.lower().endswith((".js", ".html", ".htm")) or is_php:
+        check_js(rel, data, rep)
+    if name.lower() in (".htaccess", ".user.ini", "php.ini"):
+        check_config_file(rel, data, rep)
+    if wordpress and rel.startswith("wp-content/mu-plugins/") and rel.count("/") == 2 and is_php:
+        rep.add("MEDIUM", "必ず動くプラグイン", rel, "mu-plugins は管理画面で停止できない(用途の確認が必要)")
+    if wordpress and rel.startswith("wp-content/") and rel.count("/") == 1 and name in DROPINS:
+        rep.add("MEDIUM", "ドロップイン", rel, "本体の動作を置き換えるファイル(用途の確認が必要)")
+    if not is_php and SENSITIVE_NAME.search(name) and name.lower() not in (".user.ini", "php.ini"):
+        rep.add("MEDIUM", "放置ファイル", rel, "バックアップ・ログ・鍵などの可能性(公開領域に置かない)")
+
+
+def scan_static(root, rep):
+    rep.fact("種類", "静的サイト(WordPress本体は見つからない)")
+    rep.gap("静的サイトには照合できる公式配布物がない。制作時の原本があれば差分を取ること")
+    n, hosts = 0, Counter()
+    for rel, p in walk(root, rep):
+        n += 1
+        if SERVER_EXT.search(rel):
+            rep.add("MEDIUM", "サーバー側プログラム", rel, "静的配信では動かないプログラム(用途の確認が必要)")
+        scan_content(rel, p, rep, wordpress=False)
+        if rel.lower().endswith((".html", ".htm")):
+            hosts.update(external_hosts(read_file(p, rel, rep) or b"")[0])
+    rep.fact("ファイル", "%d個" % n)
+    summarize_ransom(rep)
+    rep.checked.add("サーバー設定")
+    for h, c in sorted(hosts.items()):
+        rep.add("MEDIUM", "外部スクリプト", h, "%d箇所で読み込み(心当たりの確認が必要)" % c)
+
+
+# ---------------------------------------------------------------- SQL dump
+
+STR = re.compile(rb"'([^'\\]*(?:(?:\\.|'')[^'\\]*)*)'", re.S)
+ESC = {b"0": b"\0", b"n": b"\n", b"r": b"\r", b"t": b"\t", b"Z": b"\x1a", b"b": b"\b"}
+SKIP = re.compile(rb"(?:\s+|--[^\n]*(?:\n|$)|#[^\n]*(?:\n|$)|/\*(?!!).*?\*/)+", re.S)
+STMT = re.compile(rb"(?:[^;'\"`]+|'[^'\\]*(?:(?:\\.|'')[^'\\]*)*'|\"[^\"\\]*(?:(?:\\.|\"\")[^\"\\]*)*\"|`[^`]*`)*", re.S)
+INSERT = re.compile(rb"(?:INSERT|REPLACE)\s+(?:IGNORE\s+)?INTO\s+`?([\w$-]+)`?\s*(\([^)]*\))?\s*VALUES\s*", re.I)
+
+
+def unescape_sql(b):
+    return re.sub(rb"\\(.)|''", lambda m: b"'" if m.group(1) is None else ESC.get(m.group(1), m.group(1)), b, flags=re.S)
+
+
+def parse_dump(data):
+    """(テーブル名, {列: 値}) と、("!", 種別, 本文) を順に返す。途切れていれば ValueError。"""
+    cols, i, n = {}, 0, len(data)
+    while i < n:
+        m = SKIP.match(data, i)
+        if m:
+            i = m.end()
+            continue
+        m = INSERT.match(data, i)
+        if m:
+            table, names = m.group(1).decode("latin-1"), m.group(2)
+            keys = [c.strip(b" `\r\n\t").decode("latin-1") for c in names[1:-1].split(b",")] if names else cols.get(table)
+            i = m.end()
+            while True:
+                if data[i:i + 1] != b"(":
+                    raise ValueError("INSERT文を読めない(%d バイト目)" % i)
+                row, i = [], i + 1
+                while True:
+                    while data[i:i + 1].isspace():
+                        i += 1
+                    pre = re.compile(rb"_\w+\s*(?=')").match(data, i)
+                    if pre:
+                        i = pre.end()
+                    s = STR.match(data, i)
+                    if s:
+                        row.append(unescape_sql(s.group(1)))
+                        i = s.end()
+                    else:
+                        t = re.compile(rb"[^,()']*(?:\([^()]*\))?").match(data, i)
+                        raw = t.group().strip()
+                        if re.fullmatch(rb"0x(?:[0-9a-fA-F]{2})+", raw):
+                            raw = bytes.fromhex(raw[2:].decode())
+                        row.append(None if raw.upper() == b"NULL" else raw)
+                        i = t.end()
+                    while data[i:i + 1].isspace():
+                        i += 1
+                    c, i = data[i:i + 1], i + 1
+                    if c == b")":
+                        break
+                    if c != b",":
+                        raise ValueError("ダンプが途中で切れているか、形式が想定外(%d バイト目)" % i)
+                k = keys if keys and len(keys) == len(row) else [str(x) for x in range(len(row))]
+                yield table, dict(zip(k, row))
+                while data[i:i + 1].isspace():
+                    i += 1
+                c, i = data[i:i + 1], i + 1
+                if c == b",":
+                    while data[i:i + 1].isspace():
+                        i += 1
+                    continue
+                if c == b";":
+                    break
+                if data[i - 1:i + 1].upper() == b"ON":
+                    i = STMT.match(data, i).end() + 1
+                    break
+                raise ValueError("ダンプが途中で切れているか、形式が想定外(%d バイト目)" % i)
+            continue
+        end = STMT.match(data, i).end()
+        text = data[i:end]
+        if end < n and data[end:end + 1] != b";":
+            raise ValueError("閉じていない引用符がある(%d バイト目)" % end)
+        c = re.match(rb"\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([\w$-]+)`?\s*\((.*)", text, re.I | re.S)
+        if c:
+            cols[c.group(1).decode("latin-1")] = [x.decode("latin-1") for x in re.findall(rb"^\s*`([^`]+)`\s", c.group(2), re.M)]
+        x = re.search(rb"\bCREATE\s*(?:(?:DEFINER\s*=\s*[^\s*]+|\*/|/\*!\d+)\s*)*(TRIGGER|EVENT|PROCEDURE|FUNCTION)\b[^\n]*", text, re.I)
+        if x:
+            yield "!", {"kind": x.group(1).decode(), "text": x.group()}
+        i = end + 1
+
+
+def scan_db(path, rep, plugins=None, prefix=None):
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as fh:
+        data = fh.read()
+    users, admins, seen, opts = {}, {}, Counter(), {}
+    script_hosts = Counter()
+    try:
+        for table, row in parse_dump(data):
+            if table == "!":
+                rep.add("HIGH", "DBの自動処理", row["kind"], "WordPress標準にはないDB側の自動処理", row["text"])
+                continue
+            seen[table] += 1
+            g = lambda k: (row.get(k) or b"")
+            if table.endswith("usermeta"):
+                if g("meta_key").endswith(b"capabilities") and re.search(rb's:13:"administrator";b:1', g("meta_value")):
+                    admins[g("user_id")] = table
+            elif table.endswith("users") and "user_login" in row:
+                users[g("ID")] = (g("user_login").decode("utf-8", "replace"), g("user_email").decode("utf-8", "replace"),
+                                  g("user_registered").decode("latin-1"))
+            elif table.endswith("options") and "option_name" in row:
+                name = g("option_name").decode("utf-8", "replace")
+                if name in ("siteurl", "home", "users_can_register", "default_role", "active_plugins", "cron", "template", "stylesheet"):
+                    opts[name] = g("option_value")
+            where = "%s %s" % (table, next((k + "=" + clean(row[k] or b"", 40) for k in ("ID", "option_name", "meta_id", "umeta_id", "comment_ID", "id") if k in row), ""))
+            is_comment = table.endswith(("comments", "commentmeta"))
+            for v in row.values():
+                if not v or len(v) < 12:
+                    continue
+                for rx, msg in STRONG_PHP[:-1]:
+                    m = rx.search(v)
+                    if m:
+                        rep.add("HIGH", "DB内のPHP", where, msg, around(v, m))
+                        break
+                check_js(where, v, rep, "DB内のJavaScript")
+                if is_comment:
+                    continue
+                m = SPAM.search(v.decode("utf-8", "replace")) if len(v) < 2000000 else None
+                if m:
+                    rep.add("MEDIUM", "スパムによくある言葉", where, "改ざんで差し込まれやすい言葉(正規の記事なら問題ない)", m.group())
+                if b"<" in v:
+                    hosts, frames = external_hosts(v)
+                    script_hosts.update((h, where) for h in hosts)
+                    for h in frames:
+                        rep.add("INFO", "DB内のiframe", where, "外部ページの埋め込み", h)
+                    m = re.search(rb"<(?:div|span|p)[^>]{0,200}(?:display\s*:\s*none|left\s*:\s*-\d{3,}px|font-size\s*:\s*0)[^>]*>(?:(?!</(?:div|span|p)>).){0,400}<a\s[^>]*https?://", v, re.I | re.S)
+                    if m:
+                        rep.add("HIGH", "隠しリンク", where, "見えない要素の中に外部リンクがある", around(v, m)[-160:])
+        rep.checked.add("DBと管理者")
+    except ValueError as e:
+        rep.gap("DBダンプの検査が途中で止まった: %s" % e)
+    by = {}
+    for (h, where), c in script_hosts.items():
+        by.setdefault(h, []).append(where)
+    for h, w in sorted(by.items()):
+        rep.add("MEDIUM", "DB内の外部スクリプト", h, "%d件のデータで読み込み(心当たりの確認が必要)" % len(w), ", ".join(w[:3]))
+    rep.fact("DB", "%d表 %d行" % (len(seen), sum(seen.values())))
+    for need in ("users", "usermeta", "options", "posts"):
+        if not any(t.endswith(need) for t in seen):
+            rep.gap("DBダンプに %s 表のデータがない" % need)
+    today = dt.date.today()
+    for uid, _t in sorted(admins.items()):
+        u = users.get(uid)
+        if not u:
+            rep.add("HIGH", "管理者", "ID=" + clean(uid), "ユーザー一覧に存在しない管理者権限")
+            continue
+        try:
+            recent = (today - dt.date.fromisoformat(u[2][:10])).days <= 90
+        except ValueError:
+            recent = True
+        rep.add("MEDIUM" if recent else "INFO", "管理者", u[0], "管理者。本人の確認が必要" + ("(登録日が直近90日以内、または不正)" if recent else ""),
+                "%s 登録 %s" % (mask_email(u[1]), u[2]))
+    if opts.get("users_can_register") == b"1" and opts.get("default_role") in (b"administrator", b"editor"):
+        rep.add("HIGH", "登録設定", "options", "誰でも高い権限で登録できる設定", opts["default_role"])
+    for k in ("siteurl", "home"):
+        if k in opts:
+            rep.fact(k, clean(opts[k]))
+    if plugins is not None and "active_plugins" in opts:
+        have = {m for _, _, m in plugins.values()}
+        for ap in re.findall(rb's:\d+:"([^"]+\.php)"', opts["active_plugins"]):
+            a = ap.decode("utf-8", "replace")
+            if a not in have:
+                rep.add("MEDIUM", "有効なプラグイン", a, "DBでは有効だがファイルに見当たらない")
+    if "cron" in opts:
+        hooks = set(re.findall(rb'i:\d{9,11};a:\d+:\{s:\d+:"([^"]+)"', opts["cron"])) | set(re.findall(rb'\}\}s:\d+:"([^"]+)";a:\d+:\{s:32:', opts["cron"]))
+        known = re.compile(rb"^(wp_|delete_expired_transients|recovery_mode_|do_pings|importer_|publish_future_post|action_scheduler)")
+        for h in sorted(hooks):
+            if not known.match(h):
+                rep.add("MEDIUM", "定期処理", h.decode("utf-8", "replace"), "本体標準ではない定期処理(どのプラグインのものか確認)")
+
+
+def cmd_scan(a):
+    root = Path(a.root).resolve() if a.root else None
+    if not root and not a.sql:
+        raise SystemExit("診断するフォルダか --sql のどちらかが必要です")
+    if root and not root.is_dir():
+        raise SystemExit("フォルダがありません: %s" % root)
+    out = safe_out(a.out, root)
+    rep, plugins = Report("移転前 診断レポート", root or a.sql), None
+    if root:
+        if (root / "wp-includes/version.php").is_file():
+            sums = Checksums(a.checksum_cache, a.offline)
+            plugins = scan_wordpress(root, rep, sums, a.review_theme)
+            rep.contacted = sums.contacted
+        else:
+            hits = [p.parent.parent for p in root.glob("*/wp-includes/version.php")] + [p.parent.parent for p in root.glob("*/*/wp-includes/version.php")]
+            if hits and not a.static:
+                raise SystemExit("WordPressは下の階層にあります。次のどれかを指定してください:\n  " + "\n  ".join(map(str, hits)))
+            scan_static(root, rep)
+    if a.clamav and root:
+        clamav(root, rep)
+    elif root:
+        rep.gap("ClamAVによる既知マルウェアの検査をしていない(--clamav)")
+    if a.sql:
+        try:
+            scan_db(a.sql, rep, plugins)
+        except (OSError, EOFError) as e:
+            raise SystemExit("DBダンプを読めません: %s (%s)" % (a.sql, e))
+    elif plugins is not None:
+        rep.gap("DBダンプの指定がなく、DBは未検査(--sql)")
+    return finish(rep, out)
+
+
+def safe_out(out, *inputs):
+    out = Path(out).resolve()
+    for i in inputs:
+        if i and (out == i or i in out.parents):
+            raise SystemExit("出力先が対象フォルダの中です。原本を汚さないよう、外を指定してください: %s" % out)
+    return out
+
+
+def finish(rep, out):
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "report.json").write_text(json.dumps(rep.as_dict(), ensure_ascii=False, indent=2) + "\n", "utf-8")
+    (out / "report.md").write_text(rep.markdown(), "utf-8")
+    if rep.reinstall:
+        (out / "reinstall-plugins.md").write_text(reinstall_markdown(rep.reinstall), "utf-8")
+    for t, res in rep.reviews.items():
+        (out / ("review-%s.md" % re.sub(r"[^\w.-]", "_", t))).write_text(review_markdown(t, res), "utf-8")
+    c = rep.counts()
+    print("%s  HIGH %d / MEDIUM %d / INFO %d / 未検査 %d" % (rep.verdict(), c["HIGH"], c["MEDIUM"], c["INFO"], len(rep.gaps)))
+    for k, v in rep.areas().items():
+        print("  %s: %s" % (k, v))
+    print("レポート: %s" % (out / "report.md"))
+    return rep.exit_code()
+
+
+# ---------------------------------------------------------------- HTML helpers
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links, self.scripts, self.frames, self.forms, self.jumps = [], [], [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: v or "" for k, v in attrs}
+        rel = a.get("rel", "").lower()
+        if tag == "script" and a.get("src"):
+            self.scripts.append(a["src"])
+        if tag in ("iframe", "frame") and a.get("src"):
+            self.frames.append(a["src"])
+        if tag == "form":
+            self.forms.append((a.get("method", "get").lower(), a.get("action", "")))
+        if tag == "meta" and a.get("http-equiv", "").lower() == "refresh":
+            self.jumps.append(re.sub(r"^[^;,]*[;,]?\s*(?:url\s*=)?\s*['\"]?", "", a.get("content", ""), flags=re.I).strip("'\" "))
+        if tag == "base" and a.get("href"):
+            self.jumps.append(a["href"])
+        if tag == "link" and re.search(r"dns-prefetch|preconnect|edituri|shortlink|api\.w\.org|pingback|alternate", rel):
+            return
+        for k in ("href", "src", "data-src", "poster"):
+            if a.get(k):
+                self.links.append(a[k])
+        for k in ("srcset", "data-srcset", "imagesrcset"):
+            self.links += [x.split()[0] for x in a.get(k, "").split(",") if x.split()]
+        self.links += css_urls(a.get("style", ""))
+        if tag == "meta" and a.get("property", "").startswith("og:image"):
+            self.links.append(a.get("content", ""))
+
+
+def css_urls(text):
+    return [u.strip(" '\"") for u in re.findall(r"url\(([^)]{1,2000})\)", text, re.I)] + re.findall(r"@import\s+['\"]([^'\"]+)['\"]", text, re.I)
+
+
+def parse_html(data):
+    p = Links()
+    try:
+        p.feed(data.decode("utf-8", "replace") if isinstance(data, bytes) else data)
+    except Exception:  # 壊れたHTMLでも読めた分は使う
+        pass
+    return p
+
+
+ASSET_EXT = r"\.(?:js|mjs|css|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|mp4|webm|mp3|pdf|json|wasm)"
+
+
+def asset_urls(body, hosts):
+    """importmap や設定用JSONなど、タグの属性以外に書かれた自サイトのファイルURL。"""
+    text = html.unescape(body.decode("utf-8", "replace")).replace("\\/", "/")
+    return [u for u in re.findall(r"""https?://[^\s"'<>()\\]+?""" + ASSET_EXT + r"""(?:\?[^\s"'<>()\\]*)?(?=["'\s<>)\\])""", text, re.I) if urllib.parse.urlsplit(u).netloc.lower() in hosts]
+
+
+def host_of(url):
+    try:
+        return (urllib.parse.urlsplit(url.strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def external_hosts(data):
+    p = parse_html(data)
+    return [h for h in map(host_of, p.scripts) if h], [h for h in map(host_of, p.frames) if h]
+
+
+# ---------------------------------------------------------------- export
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+SKIP_PATH = re.compile(r"^/(wp-admin|wp-json|wp-login\.php|xmlrpc\.php|wp-cron\.php|wp-comments-post\.php|cgi-bin)(/|$)|/feed/?$|/trackback/?$|/embed/?$|\.php$", re.I)
+STRIP_HEAD = re.compile(rb"<meta name=[\"']generator[\"'][^>]*>\s*|<link[^>]*(?:EditURI|api\.w\.org|wp-json|xmlrpc\.php)[^>]*>\s*", re.I)
+
+
+def save_name(path, is_html):
+    name = urllib.parse.unquote(path)
+    if "\0" in name or "\\" in name or any(s in (".", "..") for s in name.split("/")) or re.search(r"%2f|%00", path, re.I):
+        return None
+    name = name.lstrip("/")
+    if name == "" or name.endswith("/"):
+        return name + "index.html"
+    if is_html and not re.search(r"\.html?$", name, re.I):
+        return name + "/index.html"
+    return name
+
+
+def cmd_export(a):
+    origin = urllib.parse.urlsplit(a.origin.rstrip("/"))
+    if origin.scheme not in ("http", "https") or not origin.hostname:
+        raise SystemExit("--origin は http://127.0.0.1:8080 の形で指定してください")
+    pub = urllib.parse.urlsplit(a.public.rstrip("/"))
+    if pub.scheme != "https" or not pub.hostname or pub.path:
+        raise SystemExit("--public は https://www.example.com の形で指定してください")
+    cms = (a.host or origin.netloc).lower()
+    out = Path(a.out).resolve()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit("書き出し先が空ではありません: %s" % out)
+    out.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
+    own = {cms, cms.split(":")[0], origin.netloc.lower(), pub.netloc.lower()}
+    old = sorted({cms, origin.netloc.lower()} - {pub.netloc.lower()}, key=len, reverse=True)
+
+    def fetch(path):
+        h = {"User-Agent": UA, "Host": cms}
+        if a.host:
+            h["X-Forwarded-Proto"] = "https"
+        try:
+            with opener.open(urllib.request.Request("%s://%s%s" % (origin.scheme, origin.netloc, path), headers=h), timeout=60) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def rewrite(body):
+        for h in old:
+            for q in (h.encode(), h.replace(":", "%3A").encode()):
+                body = re.sub(rb"https?:((?:\\?/){2})" + re.escape(q) + rb"(?![\w.-])", lambda m: b"https:" + m.group(1) + pub.netloc.encode(), body)
+                body = re.sub(rb"https?%3A%2F%2F" + re.escape(q), b"https%3A%2F%2F" + pub.netloc.encode(), body, flags=re.I)
+                body = re.sub(rb"(?<![:\w])//" + re.escape(q) + rb"(?![\w.-])", b"//" + pub.netloc.encode(), body)
+        return body
+
+    def local(url, base):
+        try:
+            u = urllib.parse.urlsplit(urllib.parse.urljoin("https://%s%s" % (cms, base), url.strip()))
+        except ValueError:
+            return None
+        if u.scheme not in ("http", "https") or u.netloc.lower() not in own:
+            return None
+        path = urllib.parse.quote(urllib.parse.unquote(u.path or "/"), safe="/~!$&'()*+,;=:@")
+        if SKIP_PATH.search(path):
+            return None
+        if u.query and not re.search(r"\.[a-z0-9]{2,5}$", path, re.I):
+            dynamic[path + "?" + u.query] += 1
+            return None
+        return path
+
+    dynamic, forms, errors, redirects = Counter(), set(), [], []
+    queue, seen, saved = deque(["/"] + a.path + ["/wp-sitemap.xml", "/sitemap.xml", "/robots.txt", "/favicon.ico"]), set(), {}
+    optional = {"/wp-sitemap.xml", "/sitemap.xml", "/robots.txt", "/favicon.ico"}
+    # 404ページは先に取り、そのページだけが使うファイルも書き出しの対象に入れる
+    status, hd, body = fetch("/cleanmig-404-" + hashlib.sha1(cms.encode()).hexdigest()[:12] + "/")
+    if status == 404 and "html" in (hd.get("Content-Type") or ""):
+        body = STRIP_HEAD.sub(b"", body)
+        assets = parse_html(body).links + asset_urls(body, own)
+        queue.extend(x for x in (local(f, "/") for f in assets) if x and re.search(ASSET_EXT + "$", x, re.I))
+        (out / "404.html").write_bytes(rewrite(body))
+    while queue:
+        path = queue.popleft()
+        if path in seen:
+            continue
+        seen.add(path)
+        if len(seen) > a.max_pages:
+            raise SystemExit("取得数が上限 %d を超えました。--max-pages で増やせます" % a.max_pages)
+        status, hd, body = fetch(path)
+        ctype = (hd.get("Content-Type") or "").split(";")[0].lower()
+        if status in (301, 302, 307, 308):
+            to = local(hd.get("Location", ""), path)
+            if to and to != path:
+                redirects.append((path, to))
+                queue.append(to)
+            elif not to and path not in optional:
+                errors.append("%s は外部または管理画面へ転送される" % path)
+            continue
+        if status != 200:
+            if path not in optional:
+                errors.append("%s が %d を返した" % (path, status))
+            continue
+        is_html = ctype in ("text/html", "application/xhtml+xml")
+        name = save_name(path, is_html)
+        if name is None or name in saved:
+            errors.append("%s を保存できない(名前の衝突または不正)" % path)
+            continue
+        found = []
+        if is_html:
+            body = STRIP_HEAD.sub(b"", body)
+            p = parse_html(body)
+            found = p.links
+            forms.update("%s %s" % (path, act or "(同じページ)") for m, act in p.forms if m == "post")
+            found += asset_urls(body, own)
+            found += css_urls(" ".join(re.findall(r"<style[^>]*>(.*?)</style>", body.decode("utf-8", "replace"), re.S | re.I)))
+        elif ctype == "text/css":
+            found = css_urls(body.decode("utf-8", "replace"))
+        elif ctype.endswith("javascript"):
+            found = [x for x in re.findall(r"""(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}/[^"'\s]+\.m?js[^"']*)["']""", body.decode("utf-8", "replace"))]
+        elif ctype.endswith("xml"):
+            body = re.sub(rb"<\?xml-stylesheet[^>]*\?>\s*", b"", body)
+            found = [html.unescape(x) for x in re.findall(r"<loc>\s*([^<]+?)\s*</loc>", body.decode("utf-8", "replace"))]
+        queue.extend(x for x in (local(f, path) for f in found) if x and x not in seen)
+        if is_html or ctype.startswith("text/") or ctype.endswith(("xml", "json", "javascript")):
+            body = rewrite(body)
+        dest = out / name
+        if out not in dest.resolve().parents:
+            errors.append("%s は書き出し先の外になるため保存しない" % path)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(body)
+        saved[name] = path
+    rules = sorted({"%s %s 301" % (f, t) for f, t in redirects if " " not in f + t and f.rstrip("/") != t.rstrip("/")})
+    if rules:
+        (out / "_redirects").write_text("\n".join(rules) + "\n", "utf-8")
+    print("書き出し: %d ファイル、転送 %d 件 → %s" % (len(saved), len(rules), out))
+    for title, items in (("静的配信では動かない送信フォーム(別の受け口が必要)", sorted(forms)),
+                         ("静的化できない検索・絞り込みのURL", sorted(dynamic)), ("取得できなかったもの", errors)):
+        if items:
+            print("\n%s: %d件" % (title, len(items)))
+            for x in items[:20]:
+                print("  - " + clean(x))
+    return 1 if errors else 0
+
+
+# ---------------------------------------------------------------- gate / deploy
+
+def gate(dist, target="cloudflare", allow_hosts=(), forbid=(), own=()):
+    root = Path(dist).resolve()
+    rep = Report("公開前 検査レポート", root)
+    n, missing = 0, {}
+    own = {h.lower() for h in own}
+    for rel, p in walk(root, rep):
+        n += 1
+        parts, size = rel.split("/"), p.stat().st_size
+        if any(x.startswith(".") for x in parts) and parts[0] != ".well-known":
+            rep.add("HIGH", "隠しファイル", rel, "公開してはいけない隠しファイル")
+        if SERVER_EXT.search(rel) or PHP_EXT.search(parts[-1]):
+            rep.add("HIGH", "プログラム", rel, "サーバー側プログラムは公開しない")
+        if SENSITIVE_NAME.search(parts[-1]):
+            rep.add("HIGH", "機密の可能性", rel, "バックアップ・ログ・鍵などの可能性")
+        if target == "cloudflare" and size > 25 * 1024 * 1024:
+            rep.add("HIGH", "容量", rel, "Workers静的アセットの上限25MiBを超える(R2などへ分ける)")
+        data = read_file(p, rel, rep)
+        if data is None:
+            continue
+        if PHP_TAG.search(data) and not rel.endswith((".txt", ".md")):
+            rep.add("HIGH", "プログラム", rel, "PHPコードが含まれている")
+        for rx, msg in SECRETS:
+            if rx.search(data):
+                rep.add("HIGH", "機密情報", rel, msg + "が含まれている")
+        check_js(rel, data, rep)
+        if rel.lower().endswith((".html", ".htm", ".js", ".css", ".xml", ".json", ".txt", "_redirects")):
+            for f in forbid:
+                if f.encode() in data:
+                    rep.add("HIGH", "管理側ホスト名", rel, "公開物に管理側のホスト名が残っている", f)
+            if re.search(rb"https?:(?:\\?/){2}(?:localhost|127\.0\.0\.1)", data) and not rel.lower().endswith(".js"):
+                rep.add("HIGH", "管理側ホスト名", rel, "公開物に localhost へのURLが残っている")
+            if "【要記入】".encode() in data:
+                rep.add("HIGH", "未記入", rel, "【要記入】が残っている")
+        if rel.lower().endswith((".html", ".htm")):
+            scripts, frames = external_hosts(data)
+            for kind, hs in (("スクリプト", scripts), ("埋め込み", frames)):
+                for h in sorted(set(hs) - set(allow_hosts) - own):
+                    rep.add("HIGH", "未承認の外部" + kind, rel, "確認済みなら --allow-host %s で許可する" % h, h)
+            page = parse_html(data)
+            for kind, urls in (("送信先", [act for _, act in page.forms]), ("自動転送", page.jumps)):
+                for h in sorted({h for h in map(host_of, urls) if h} - set(allow_hosts) - own):
+                    rep.add("HIGH", "未承認の外部" + kind, rel, "確認済みなら --allow-host %s で許可する" % h, h)
+            for u in set(page.links + asset_urls(data, own)):
+                try:
+                    s = urllib.parse.urlsplit(urllib.parse.urljoin("https://site.invalid/" + urllib.parse.quote(rel), u))
+                except ValueError:
+                    continue
+                if s.netloc.lower() in own | {"site.invalid"} and re.search(ASSET_EXT + "$", s.path, re.I):
+                    f = urllib.parse.unquote(s.path).lstrip("/")
+                    if not os.path.isfile(root / f):
+                        missing.setdefault(f, []).append(rel)
+    for f, w in sorted(missing.items()):
+        rep.add("HIGH" if f.endswith((".js", ".css", ".mjs")) else "MEDIUM", "参照切れ", f, "%d ページが参照するファイルがない" % len(w), ", ".join(w[:3]))
+    if not (root / "index.html").is_file():
+        rep.add("HIGH", "構成", "index.html", "トップページがない")
+    if not (root / "404.html").is_file():
+        rep.add("INFO", "構成", "404.html", "404ページがない")
+    if target == "cloudflare" and n > 20000:
+        rep.add("INFO", "容量", "全体", "%d ファイル。Workers無料プランの上限20,000を超える(有料は100,000)" % n)
+    if target == "aws" and (root / "_redirects").is_file():
+        rep.add("MEDIUM", "構成", "_redirects", "AWSでは効かない。CloudFront側で転送を設定する")
+    rep.fact("ファイル", "%d個" % n)
+    return rep
+
+
+HEADERS = """/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Strict-Transport-Security: max-age=86400
+"""
+
+
+def run(cmd, cwd=None, capture=False):
+    print("$ " + " ".join(cmd))
+    env = {**os.environ, "DO_NOT_TRACK": "1"}  # 外部CLIの利用状況送信を止める
+    r = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else None, text=True)
+    if r.returncode:
+        raise SystemExit("失敗しました(終了コード %d): %s" % (r.returncode, cmd[0]))
+    return (r.stdout or "").strip()
+
+
+def cmd_gate(a):
+    root = Path(a.dist).resolve()
+    if not root.is_dir():
+        raise SystemExit("フォルダがありません: %s" % root)
+    return finish(gate(root, a.target, a.allow_host, a.forbid, a.own_host), safe_out(a.out, root))
+
+
+def cmd_deploy(a):
+    root = Path(a.dist).resolve()
+    if not root.is_dir():
+        raise SystemExit("フォルダがありません: %s" % root)
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,50}[a-z0-9]", a.name):
+        raise SystemExit("--name は英小文字・数字・ハイフンで指定してください")
+    for d in a.domain:
+        if not HOSTNAME.match(d):
+            raise SystemExit("ドメインの形が正しくありません: %s" % d)
+    if a.target == "cloudflare" and bool(a.domain) == a.workers_dev:
+        raise SystemExit("--domain か --workers-dev のどちらか一方を指定してください")
+    if a.account_id and not re.fullmatch(r"[0-9a-f]{32}", a.account_id):
+        raise SystemExit("--account-id は32桁の英数字です")
+    if a.target == "aws" and (len(a.domain) != 1 or not re.fullmatch(r"arn:aws:acm:us-east-1:\d{12}:certificate/[\w-]+", a.cert_arn or "")):
+        raise SystemExit("AWSでは --domain を1つと、us-east-1 の --cert-arn が必要です")
+    work = safe_out(a.work, root)
+    if root in [work, *work.parents] or work in root.parents:
+        raise SystemExit("--work は公開フォルダと重ならない場所にしてください")
+    rep = gate(root, a.target, a.allow_host, a.forbid, a.domain + a.own_host)
+    finish(rep, work / "gate")
+    if rep.counts()["HIGH"]:
+        print("HIGH が残っているため、公開しません。")
+        return 1
+    release = work / ("release-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+    site = release / "site"
+    shutil.copytree(root, site)
+    if a.target == "cloudflare" and not (site / "_headers").exists():
+        (site / "_headers").write_text(HEADERS, "utf-8")
+    where = ", ".join(a.domain) or "workers.dev"
+    if a.apply and a.account_id:
+        print("公開先アカウント: " + a.account_id)
+    if a.apply and not a.yes:
+        if input("%s の %s へ公開します。続けるには %s と入力: " % (a.target, where, a.name)).strip() != a.name:
+            print("中止しました。")
+            return 1
+
+    if a.target == "cloudflare":
+        cfg = {"name": a.name, "compatibilityDate": (dt.date.today() - dt.timedelta(days=7)).isoformat(),
+               "workersDev": a.workers_dev, "previewUrls": False,
+               "assets": {"htmlHandling": "auto-trailing-slash", "notFoundHandling": "404-page"}}
+        if a.domain:
+            cfg["domains"] = a.domain
+        (release / "package.json").write_text(json.dumps({"name": a.name, "private": True, "type": "module"}) + "\n", "utf-8")
+        (release / "cloudflare.config.ts").write_text(
+            'import { defineConfig } from "cf/config";\n\nexport default defineConfig({ %sworker: %s });\n' % ('accountId: "%s", ' % a.account_id if a.account_id else "", json.dumps(cfg, ensure_ascii=False, indent=2)), "utf-8")
+        if not a.account_id:
+            print("注意: --account-id の指定がありません。複数のアカウントに入れる方は、公開先を固定してください。")
+        run(["npm", "install", "--no-audit", "--no-fund", "--save-dev", "--save-exact", CF_CLI], cwd=release)
+        run(["npx", "--no-install", "cf", "deploy", "./site"] + ([] if a.apply else ["--dry-run"]), cwd=release)
+    else:
+        tpl = Path(a.template or Path(__file__).resolve().parent.parent / "infra/aws/site.yaml")
+        params = ["DomainName=" + a.domain[0], "CertificateArn=" + a.cert_arn] + (["WebAclArn=" + a.web_acl_arn] if a.web_acl_arn else [])
+        aws = ["aws"] + (["--profile", a.aws_profile] if a.aws_profile else []) + ["--region", "us-east-1"]
+        up = aws + ["cloudformation", "deploy", "--stack-name", a.name, "--template-file", str(tpl), "--no-fail-on-empty-changeset", "--parameter-overrides"] + params
+        sync = lambda b: aws + ["s3", "sync", str(site), "s3://%s" % b, "--delete", "--exclude", "_headers", "--exclude", "_redirects"]
+        inv = lambda i: aws + ["cloudfront", "create-invalidation", "--distribution-id", i, "--paths", "/*"]
+        if not a.apply:
+            print("予行(AWSには接続していません)。--apply で次を実行します:")
+            for c in (up, sync("<BucketName>"), inv("<DistributionId>")):
+                print("  " + " ".join(c))
+        else:
+            run(up)
+            raw = run(aws + ["cloudformation", "describe-stacks", "--stack-name", a.name, "--query", "Stacks[0].Outputs", "--output", "json"], capture=True)
+            o = {x["OutputKey"]: x["OutputValue"] for x in json.loads(raw)}
+            run(sync(o["BucketName"]))
+            run(inv(o["DistributionId"]))
+            print("DNSの向き先: %s" % o["DistributionDomain"])
+    print(("公開しました: " if a.apply else "予行が終わりました: ") + where)
+    print("この版の控え: %s" % release)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="cleanmig", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan", help="移転元のファイルとDBを診断(読み取り専用)")
+    s.add_argument("root", nargs="?")
+    s.add_argument("--sql", help="DBダンプ(.sql / .sql.gz)")
+    s.add_argument("--out", required=True)
+    s.add_argument("--static", action="store_true", help="WordPressを探さず静的サイトとして扱う")
+    s.add_argument("--review-theme", action="append", default=[], metavar="NAME", help="公式と照合できるテーマでも検査票を出す")
+    s.add_argument("--clamav", action="store_true", help="手元のClamAV(clamscan)も使う")
+    s.add_argument("--offline", action="store_true", help="公式チェックサムを取りに行かない")
+    s.add_argument("--checksum-cache", help="取得したチェックサムの保存先")
+    s.set_defaults(fn=cmd_scan)
+    e = sub.add_parser("export", help="再構築したWordPressを静的ファイルへ書き出す")
+    e.add_argument("--origin", required=True, help="手元のWordPress 例 http://127.0.0.1:8080")
+    e.add_argument("--host", help="WordPressに設定した管理側ホスト名 例 cms.example.com")
+    e.add_argument("--public", required=True, help="公開URL 例 https://www.example.com")
+    e.add_argument("--out", required=True)
+    e.add_argument("--path", action="append", default=[], help="リンクされていないページを追加")
+    e.add_argument("--max-pages", type=int, default=20000)
+    e.set_defaults(fn=cmd_export)
+    for name, fn, hlp in (("gate", cmd_gate, "公開フォルダを検査"), ("deploy", cmd_deploy, "検査に通ったものを公開(既定は予行)")):
+        d = sub.add_parser(name, help=hlp)
+        d.add_argument("dist")
+        d.add_argument("--target", choices=("cloudflare", "aws"), default="cloudflare")
+        d.add_argument("--allow-host", action="append", default=[], help="確認済みの外部スクリプト・埋め込みのホスト")
+        d.add_argument("--forbid", action="append", default=[], help="公開物に残ってはいけない文字列(管理側ホスト名など)")
+        d.add_argument("--own-host", action="append", default=[], help="このサイト自身のホスト名 例 www.example.com")
+        d.set_defaults(fn=fn)
+        if name == "gate":
+            d.add_argument("--out", required=True)
+        else:
+            d.add_argument("--name", required=True, help="Worker名 / CloudFormationスタック名")
+            d.add_argument("--domain", action="append", default=[])
+            d.add_argument("--workers-dev", action="store_true", help="独自ドメインでなく workers.dev に出す(誰でも見られる)")
+            d.add_argument("--work", required=True, help="版の控えを残す作業フォルダ")
+            d.add_argument("--apply", action="store_true", help="実際に公開する")
+            d.add_argument("--yes", action="store_true", help="公開時の確認入力を省く")
+            d.add_argument("--account-id", help="CloudflareのアカウントID。公開先を固定する")
+            d.add_argument("--cert-arn")
+            d.add_argument("--web-acl-arn")
+            d.add_argument("--aws-profile")
+            d.add_argument("--template")
+    a = ap.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
