@@ -6,7 +6,7 @@
   gate    公開するフォルダを検査し、問題があれば止める
   deploy  gate を通ったものだけを Cloudflare / AWS へ公開する(既定は予行)
 
-Python 3.9+ の標準ライブラリだけで動く。診断対象のPHPは一切実行しない。
+Python 3.10+ の標準ライブラリだけで動く。診断対象のPHPは一切実行しない。
 """
 import argparse
 import datetime as dt
