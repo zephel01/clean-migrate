@@ -74,7 +74,8 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 | 診断、静的化、公開前検査 | 擬似環境で確認 |
 | 隔離コンテナでの検査 | 実機(Ubuntu)で確認 |
 | Cloudflareへの公開、Access、Tunnelの奥のWordPress | 実環境で確認 |
-| WAF、AWSへの公開 | **設定の検証だけ。実環境では未確認** |
+| WAFのカスタムルールとレート制限 | 実環境(Freeプラン)で確認 |
+| WAFのマネージドルール(Pro以上)、AWSへの公開 | **設定の検証だけ。実環境では未確認** |
 
 ## 分かっている限界
 
