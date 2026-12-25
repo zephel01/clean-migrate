@@ -1,0 +1,43 @@
+<!doctype html><meta charset="utf-8"><title>clean-migrate architecture</title>
+<!-- README用の構成図。architecture.html?lang=ja / ?lang=en をブラウザで開き、#fig を幅1400pxで画像にする -->
+<style>body{margin:0;background:#050a1c;font-family:"Noto Sans CJK JP","Noto Sans JP",sans-serif}#fig{width:1400px;display:block}</style>
+<svg id="fig" viewBox="0 0 1400 1090" xmlns="http://www.w3.org/2000/svg"></svg>
+<script>
+const EN=new URLSearchParams(location.search).get('lang')==='en',L=(j,e)=>EN?e:j;
+const C={bg:'#0a1330',line:'#3aa0d8',or:'#ff9a3c',ye:'#ffd166',tx:'#e8eefc',mu:'#9fb0d6',gr:'#6fd39b',red:'#ff7b7b'};
+let s=`<defs>`+
+[['b',C.line],['o',C.or],['r',C.red],['g',C.gr]].map(([k,c])=>`<marker id="m${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="${c}"/></marker>`).join('')+`</defs><rect width="1400" height="1090" fill="#0d1838"/>`;
+const T=(x,y,t,o={})=>s+=`<text x="${x}" y="${y}" fill="${o.c||C.tx}" font-size="${o.s||17}" font-weight="${o.w||400}" text-anchor="${o.a||'middle'}">${t}</text>`;
+const B=(x,y,w,h,ls,o={})=>{s+=`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" fill="${o.f||'rgba(18,32,72,.9)'}" stroke="${o.c||C.line}" stroke-width="${o.sw||1.6}" ${o.d?'stroke-dasharray="7 6"':''}/>`;
+ const lh=24,y0=y+h/2-(ls.length-1)*lh/2+6;ls.forEach((t,i)=>T(x+w/2,y0+i*lh,t,i?{s:15,c:C.mu}:{s:19,w:700,c:o.tc||'#fff'}))};
+const A=(d,k='b',o='')=>s+=`<path d="${d}" fill="none" stroke="${{b:C.line,o:C.or,r:C.red,g:C.gr}[k]}" stroke-width="2.6" marker-end="url(#m${k})" ${o}/>`;
+const tag=(x,y,w,t,c)=>{s+=`<rect x="${x}" y="${y}" width="${w}" height="36" rx="8" fill="${c}"/>`;T(x+w/2,y+25,t,{c:C.bg,w:700,s:19})};
+// ---- before
+tag(40,34,L(110,110),L('移行前','Before'),C.mu);T(170,60,L('よくある構成：全員が同じ入口から、同じサーバーに入る','A common setup: everyone enters the same server through the same door'),{a:'start',w:700,s:22,c:'#fff'});
+B(40,100,190,62,[L('訪問者','Visitors')]);B(40,185,190,62,[L('管理者','Admins')],{c:C.ye,tc:C.ye});B(40,270,190,62,[L('探索・攻撃','Scans and attacks')],{c:C.red,tc:C.red});
+s+=`<rect x="420" y="92" width="940" height="248" rx="16" fill="rgba(159,176,214,.07)" stroke="${C.mu}" stroke-width="1.6"/>`;
+T(445,124,L('レンタルサーバー（公開）','Shared hosting (public)'),{a:'start',w:700,c:C.mu});
+B(450,144,250,170,['WordPress (PHP)',L('ページ表示','Pages'),L('管理画面','Admin screens'),'wp-login / xmlrpc'],{c:C.or});
+B(760,144,260,78,[L('プラグイン・テーマ','Plugins and themes'),L('公開側で動く','Run on the public side')]);B(760,236,260,78,['uploads',L('画像置き場','Images and files')]);B(1080,144,250,170,[L('DB','Database'),L('同じ契約の中','Under the same account')]);
+A('M230 131H335V176H448');A('M230 216H448','o');A('M230 301H335V262H448','r');A('M700 183H758');A('M700 275H758');A('M1020 183H1078');
+T(40,374,L('どこかに1つ穴があると、公開側・管理画面・DBへ続けて届きうる','One hole anywhere can lead on to the site, the admin screens and the database'),{a:'start',c:C.or,w:700,s:18});
+s+=`<path d="M40 410H1360" stroke="rgba(159,176,214,.3)"/>`;
+// ---- after
+tag(40,436,110,L('移行後','After'),C.or);T(170,462,L('見せる場所と、書く場所を分ける','Separate the place people read from the place you write'),{a:'start',w:700,s:22,c:'#fff'});
+B(40,540,190,62,[L('訪問者','Visitors')]);B(40,690,190,62,[L('探索・攻撃','Scans and attacks')],{c:C.red,tc:C.red});B(40,840,190,62,[L('管理者','Admins')],{c:C.ye,tc:C.ye});
+s+=`<rect x="290" y="492" width="540" height="446" rx="16" fill="rgba(255,154,60,.06)" stroke="${C.or}" stroke-width="1.8"/>`;T(312,522,'Cloudflare',{a:'start',w:700,c:C.or,s:19});
+B(320,540,150,362,['WAF',L('探索を止める','Blocks scans'),L('書き込みを止める','Blocks writes'),L('連打を抑える','Slows repeated'),...(EN?['logins']:[])],{c:C.or,tc:C.or});
+B(560,540,240,78,[L('静的サイト','Static site'),L('Workers。PHPもDBもない','Workers. No PHP, no DB')],{c:C.gr,tc:C.gr});
+B(560,832,240,78,['Access',L('許可した人だけを通す','Only people you approve')],{c:C.ye,tc:C.ye});
+A('M230 571H318');A('M470 571H558');A('M230 871H318','o');A('M470 871H558','o');A('M230 721H318','r');
+s+=`<rect x="880" y="660" width="480" height="278" rx="16" fill="rgba(58,160,216,.08)" stroke="${C.line}" stroke-width="1.8"/>`;T(900,690,L('Docker（公開ポートなし）','Docker (no public ports)'),{a:'start',w:700,c:C.line,s:18});
+B(900,832,130,78,['cloudflared','Tunnel']);B(1080,832,136,78,['WordPress',L('書く場所','Writing')],{c:C.ye,tc:C.ye});B(1190,712,152,66,['cron',L('予約投稿','Scheduled posts')]);B(1250,832,96,78,['MariaDB',L('外へ出ない','Isolated')]);
+A('M800 871H898','o');A('M1030 871H1078','o');A('M1216 871H1248');A('M1203 778V830');
+B(880,540,480,78,[L('静的化 → 公開前の検査 → 公開','Export → pre-publish check → deploy'),'export → gate → deploy'],{c:C.gr,tc:C.gr});
+A('M1140 832V620','g');A('M880 579H802','g');
+T(40,984,L('公開側で動くプログラムがないので、WordPressの穴に外から直接は届かない','No program runs on the public side, so holes in WordPress cannot be reached directly from outside'),{a:'start',c:C.gr,w:700,s:18});
+T(40,1014,L('TunnelはDocker側から外へつなぐだけ。サーバーのポートは開けない。管理画面はAccessを通り、そのあとWordPressのログインがある','The Tunnel only connects outward from Docker, so no server port is opened. Admins pass Access first, then the WordPress login'),{a:'start',s:16,c:C.tx});
+T(40,1040,L('検索・コメント・会員機能・カートは、静的サイトでは動かない。フォームは別の受け口が要る','Search, comments, member features and carts do not work on a static site. Forms need a separate endpoint'),{a:'start',s:16,c:C.mu});
+T(40,1066,L('公開側はS3 + CloudFrontも選べる（設定の検証だけで、実環境では未確認）','The public side can also be S3 + CloudFront (configuration validated only, not tested live)'),{a:'start',s:16,c:C.mu});
+document.getElementById('fig').innerHTML=s;
+</script>
