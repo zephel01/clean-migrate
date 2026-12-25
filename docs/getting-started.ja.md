@@ -162,6 +162,8 @@ python3 tool/cleanmig.py deploy work/dist-preview --name my-site-preview --worke
 
 **2回に分けます。** 一度にやると、不具合が出たときに原因が分かりません。ドメインの移管は要りません。変えるのは「ネームサーバー」だけです。
 
+始める前に、[契約の棚卸し](service-inventory.ja.md)で、転送サービスや古いオプションの移し忘れがないかを確かめてください。あとでドメインを移管するときの順番も、そこにあります。
+
 ### 6-1. 今のDNSを調べる
 
 ```bash
