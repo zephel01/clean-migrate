@@ -804,8 +804,12 @@ def scan_wordpress(root, rep, sums, review_also=()):
         scan_content(rel, p, rep, wordpress=True)
 
     if core is not None:
-        for rel in sorted(k for k in core if not k.startswith("wp-content/") and k not in seen_core):
-            if rel not in ("readme.html", "license.txt", "wp-config-sample.php"):
+        lost = sorted(k for k in core if not k.startswith("wp-content/") and k not in seen_core and k not in ("readme.html", "license.txt", "wp-config-sample.php"))
+        if len(lost) > 20:
+            rep.add("MEDIUM", "本体の欠落", "全体", "公式配布物にあるファイルが%d個ない。コピーの取り漏れの可能性がある" % len(lost), ", ".join(lost[:3]) + " など")
+            rep.gap("本体のファイルが%d個足りない。取り漏れなら、ほかの場所も足りないおそれがあるので、取り直してから調べる" % len(lost))
+        else:
+            for rel in lost:
                 rep.add("MEDIUM", "本体の欠落", rel, "公式配布物にあるファイルがない")
     rep.fact("ファイル", "%d個(うち公式と一致 %d個)" % (total, len(verified)))
     for t in review_also:
