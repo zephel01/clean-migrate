@@ -474,6 +474,64 @@ class Cert(Base):
                 run("cert", bad, "--out", self.t / "r")
 
 
+class Share(Base):
+    SECRETS = ("yamada", "山田", "hanako", "090-", "5678", "203.0.113.9", "hunter2", "unter2", "Babcdef")
+
+    def make(self, *extra):
+        php = lambda tail: "<?php eval(base64_decode($_POST['a'])); " + tail
+        root = self.site(**{
+            "wp-includes/version.php": "<?php $wp_version = '7.2'; $wp_local_package = 'ja';",
+            "wp-content/themes/yamada-corp/style.css": "/*\nTheme Name: Y\nVersion: 1\n*/",
+            "wp-content/themes/yamada-corp/f.php": "<?php $db_password = 'hunter22'; system($_GET['c']);",
+            "wp-content/uploads/山田.php": php("/* 090-1234-5678 info@yamada-corp.co.jp */"),
+            "wp-content/uploads/b.php": php("/* yamada_admin password=hunter22 */"),
+            "wp-content/uploads/c.php": php("/* 7777777777777 */ $x='https://www.yamada-corp.co.jp/';")})
+        sql = self.t / "d.sql"
+        t = lambda name, cols, row: "CREATE TABLE `%s` (\n%s\n);\nINSERT INTO `%s` VALUES %s;\n" % (name, ",\n".join("  `%s` text" % x for x in cols), name, row)
+        sql.write_text(t("wp_options", ("option_id", "option_name", "option_value"), "(1,'home','https://www.yamada-corp.co.jp')")
+                       + t("wp_users", ("ID", "user_login", "user_pass", "user_email", "user_registered"), "(1,'yamada_admin','$P$Babcdefghijk','yamada@yamada-corp.co.jp','2020-01-01 00:00:00')")
+                       + t("wp_usermeta", ("umeta_id", "user_id", "meta_key", "meta_value"), "(1,1,'wp_capabilities','a:1:{s:13:\"administrator\";b:1;}')")
+                       + t("wp_posts", ("ID", "post_content"), "(5,'山田花子 090-1234-5678<div style=\"display:none\"><a href=\"https://casino.example/\">x</a></div>')"), "utf-8")
+        log = self.t / "access.log"
+        log.write_text('203.0.113.9 - - [20/Dec/2026:10:00:00 +0900] "POST /wp-content/uploads/b.php?email=hanako@example.net HTTP/1.1" 200 5 "-" "curl"\n', "utf-8")
+        code, out = run("check", root, "--sql", sql, "--logs", log, "--offline", "--out", self.t / "o", *extra)
+        return code, json.loads((self.t / "o/share/send.json").read_text("utf-8"))
+
+    def test_names_and_secrets_are_masked_but_malice_is_kept(self):
+        code, d = self.make()
+        text = json.dumps(d, ensure_ascii=False)
+        for w in self.SECRETS:
+            self.assertNotIn(w, text)
+        self.assertEqual(code, 1)
+        self.assertIn("eval(base64_decode(", text)
+        self.assertIn("casino.example", text)
+        self.assertTrue({"不審なPHP", "使われた形跡", "管理者", "隠しリンク"} <= {f["category"] for f in d["findings"]})
+        local = (self.t / "o/share/keep-local.md").read_text("utf-8")
+        self.assertIn("山田.php", local)
+
+    def test_hash_identifies_the_file(self):
+        _, d = self.make()
+        f = next(f for f in d["findings"] if f["where"].startswith("wp-content/uploads/b.php"))
+        self.assertEqual(f["sha256"], c.digest(self.t / "site/wp-content/uploads/b.php", "sha256"))
+
+    def test_unknown_site_name_is_reported(self):
+        run("scan", self.site(**{"a.php": "x"}), "--static", "--out", self.t / "r")
+        _, out = run("share", self.t / "r/report.json", "--out", self.t / "s")
+        self.assertIn("--own-host", out)
+
+    def test_no_evidence_and_hide(self):
+        run("scan", self.site(**{"p/secretclient.php": "<?php eval($_GET['x']);"}), "--static", "--out", self.t / "r")
+        run("share", self.t / "r/report.json", "--no-evidence", "--hide", "SecretClient", "--own-host", "a.example", "--out", self.t / "s")
+        text = (self.t / "s/send.json").read_text("utf-8")
+        self.assertNotIn("secretclient", text)
+        self.assertEqual({f["evidence"] for f in json.loads(text)["findings"]}, {""})
+
+    def test_refuses_other_json(self):
+        (self.t / "x.json").write_text('{"tool": "other"}')
+        with self.assertRaises(SystemExit):
+            run("share", self.t / "x.json", "--out", self.t / "s")
+
+
 class Export(Base):
     def test_crawl(self):
         pages = {"/": ("text/html", '<a href="https://cms.example.com/%E6%96%BD/">a</a><link rel="stylesheet" href="/s.css?ver=1">'

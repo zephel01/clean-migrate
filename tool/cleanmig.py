@@ -4,6 +4,8 @@
   scan    WordPress / 静的サイトのファイル一式とDBダンプを診断する(読み取り専用)
   logs    アクセスログを読み、侵入の跡と、scan で見つけたファイルが使われた形跡を探す
   summary scan と logs の結果を1枚にまとめる
+  check   scan、logs、summary、share を続けて行う
+  share   ほかの人に見てもらうため、名前や連絡先を伏せた結果を作る
   export  手元の隔離環境で再構築したWordPressを静的ファイルへ書き出す
   dns     今のDNSを調べ、Cloudflareへ切り替える前に、メールが止まる形や写し漏れを知らせる
   cert    今の証明書の発行元、期限、入っている名前を調べる
@@ -535,7 +537,8 @@ def digest(p, algo):
 
 
 def around(data, m):
-    return data[max(0, m.start() - 10):m.end() + 60]
+    """見つけた所から後ろだけ。手前を含めると、パスワードなどの端が切れて入り、伏せられなくなる。"""
+    return data[m.start():m.end() + 60]
 
 
 def check_php(rel, data, rep):
@@ -998,7 +1001,7 @@ def scan_db(path, rep, plugins=None, prefix=None):
                         rep.add("INFO", "DB内のiframe", where, "外部ページの埋め込み", h)
                     m = re.search(rb"<(?:div|span|p)[^>]{0,200}(?:display\s*:\s*none|left\s*:\s*-\d{3,}px|font-size\s*:\s*0)[^>]*>(?:(?!</(?:div|span|p)>).){0,400}<a\s[^>]*https?://", v, re.I | re.S)
                     if m:
-                        rep.add("HIGH", "隠しリンク", where, "見えない要素の中に外部リンクがある", around(v, m)[-160:])
+                        rep.add("HIGH", "隠しリンク", where, "見えない要素の中に外部リンクがある", v[v.lower().rindex(b"<a", m.start(), m.end()):m.end() + 60])
         rep.checked.add("DBと管理者")
     except ValueError as e:
         rep.gap("DBダンプの検査が途中で止まった: %s" % e)
@@ -1071,7 +1074,24 @@ def cmd_scan(a):
             raise SystemExit("DBダンプを読めません: %s (%s)" % (a.sql, e))
     elif plugins is not None:
         rep.gap("DBダンプの指定がなく、DBは未検査(--sql)")
+    if root:
+        add_hashes(root, rep)
     return finish(rep, out)
+
+
+def add_hashes(root, rep):
+    """検出したファイルの指紋。中身を送らずに、同じファイルかどうかを確かめられる。"""
+    done = {}
+    for f in rep.findings:
+        rel = re.sub(r":\d+$", "", f["where"])
+        if rel not in done:
+            p = root / rel
+            try:
+                done[rel] = digest(p, "sha256") if p.is_file() and not p.is_symlink() else None
+            except (OSError, ValueError):
+                done[rel] = None
+        if done[rel]:
+            f["sha256"] = done[rel]
 
 
 def safe_out(out, *inputs):
@@ -1562,6 +1582,176 @@ def cmd_summary(a):
         print("%s / %s: %s" % (r[0] or "  〃", r[1], r[2]))
     print("まとめ: %s" % (out / "summary.md"))
     return 1 if any("疑い" in r[2] or "確認が必要" in r[2] or "食い違い" in r[2] for r in rows) else 2
+
+
+# ---------------------------------------------------------------- share
+
+OWN, FOLDER = "<自サイト>", "<フォルダ>"
+IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\d.])")
+IPV6 = re.compile(r"(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?:/\d{1,3})?(?![\w:])", re.I)
+EMAIL = re.compile(r"[\w.+*%-]+@[\w-]+(?:\.[\w-]+)*")
+PHONE = re.compile(r"(?<![\w-])(?:\+81[- ]?|0)\d{1,4}[- ]\d{1,4}[- ]\d{3,4}(?![\w-])")
+SECRET = re.compile(r"""((?:pass(?:word|wd)?|pwd|secret|token|api_?key|auth|salt|_KEY)\w*['"]?\s*(?:=>|[=:,])\s*)(['"]?)[^'"\s,;)&]{3,}\2?""", re.I)
+PASSHASH = re.compile(r"\$(?:wp\$2y|P|H|2[aby]|argon2\w*)\$[\w./$=,+-]{8,}")
+QUERY = re.compile(r"([?&;](?:e?mail|name|user\w*|login|log|tel|phone|address|key|q|s)=)[^&\s#]+", re.I)
+HOME = re.compile(r"(?<![\w.])/(?:home\d*|var/www|Users|usr/home|virtual|srv|web)(?:/[^/\s'\"]+){1,2}")
+WIDE = re.compile(r"[^\x00-\x7f]+(?:[ ]?[^\x00-\x7f]+)*")
+FIXED_WHERE = re.compile(r"^(全体|ほか\d+件)$")
+SEND_FACTS = ("WordPress", "種類", "ファイル", "DB", "ClamAV", "プラグイン", "ログ", "期間", "検査との突き合わせ")
+
+
+class Mask:
+    """名前や連絡先を伏せる。同じものは同じ番号になるので、つながりは分かる。"""
+
+    def __init__(self, reports, hosts=(), words=()):
+        self.seen, self.used = {}, Counter()
+        hosts = {h.strip().lower() for h in hosts if h.strip()}
+        users, themes = set(), set()
+        for d in reports:
+            for k in ("siteurl", "home"):
+                h = urllib.parse.urlsplit(str(d["facts"].get(k, ""))).hostname
+                if h:
+                    hosts.add(h.lower())
+            for f in d["findings"]:
+                if f["category"] == "管理者" and not f["where"].startswith("ID="):
+                    users.add(f["where"])
+                m = re.match(r"wp-content/themes/([^/]+)$", f["where"])
+                if m and f["category"] == "照合できないコード":
+                    themes.add(m.group(1))
+        self.cut = sorted(hosts | {x.lower() for x in themes | users | set(words)}, key=len, reverse=True)
+        bases = {h[4:] if h.startswith("www.") else h for h in hosts}
+        longest = lambda xs: "|".join(re.escape(x) for x in sorted(xs, key=len, reverse=True))
+        self.hosts = re.compile(r"(?<![\w-])(?:[\w-]+\.)*(?:%s)(?![\w-]|\.\w)" % longest(bases), re.I) if bases else None
+        self.words = [(re.compile(re.escape(w), re.I), "伏せた語") for w in sorted({w for w in words if w}, key=len, reverse=True)]
+        labels = {b.split(".")[0] for b in bases if "." in b}
+        self.labels = [re.compile(r"(?<![a-z0-9])%s(?![a-z0-9])" % re.escape(x), re.I) for x in labels if len(x) > 3 and x not in ("blog", "shop", "test", "site", "mail", "home", "news", "info")]
+        # 短い名前は、ほかの語の一部に当たりやすいので、前後が英数字でないときだけ置き換える
+        self.words += [(re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(x)), n) for xs, n in ((themes, "テーマ"), (users, "ユーザー")) for x in sorted(xs, key=len, reverse=True)]
+        self.guess = not bases
+
+    def token(self, kind, value):
+        k = (kind, value.lower())
+        if k not in self.seen:
+            self.used[kind] += 1
+            self.seen[k] = "<%s%d>" % (kind, self.used[kind])
+        return self.seen[k]
+
+    def text(self, s, own_words=False):
+        """own_words=True は、日本語がツールの決まり文句だけの欄。それ以外の日本語は字数だけ残す。"""
+        s = re.sub(r"review-\S+\.md", "review-<テーマ>.md", clean(s, 400))
+        for w in self.cut:  # 抜き書きの終わりで名前が切れていても伏せる
+            n = next((n for n in range(len(w) - 1, 3, -1) if s.lower().rstrip("…").endswith(w[:n])), 0)
+            if n:
+                s = s.rstrip("…")[:-n] + "<途中で切れた名前>"
+                break
+        s = EMAIL.sub("<メール>", s)
+        if self.hosts:
+            s = self.hosts.sub(OWN, s)
+        for rx, kind in self.words:
+            s = rx.sub(lambda m: self.token(kind, m.group()), s)
+        for rx in self.labels:
+            s = rx.sub(OWN, s)
+        s = PASSHASH.sub("<パスワードの記録>", s)
+        s = SECRET.sub(lambda m: m.group(1) + "<値>", s)
+        s = QUERY.sub(r"\1<値>", s)
+        s = HOME.sub(FOLDER, s)
+        s = PHONE.sub("<電話>", s)
+        s = IPV4.sub(lambda m: self.token("IP", m.group()), s)
+        s = IPV6.sub(lambda m: self.token("IP", m.group()) if re.search(r"[0-9a-f]", m.group(), re.I) and not re.fullmatch(r"\d{1,2}:\d\d:\d\d", m.group()) else m.group(), s)
+        if not own_words:
+            parts = re.split(r"(<[^<>\s]{1,12}>)", s)
+            s = "".join(p if i % 2 else WIDE.sub(lambda m: "<日本語%d字>" % len(m.group()), p) for i, p in enumerate(parts))
+        return s
+
+
+LOG_KINDS = ("使われた形跡", "ログインの突破", "管理画面での操作", "管理画面の利用", "外からの探り")
+
+
+def load_report(p):
+    try:
+        d = json.loads(Path(p).read_text("utf-8"))
+        if d["tool"] != "cleanmig" or not isinstance(d["facts"], dict) or not isinstance(d["not_checked"], list):
+            raise ValueError("cleanmigの報告書ではない")
+        for f in d["findings"]:
+            if not all(isinstance(f[k], str) for k in ("severity", "category", "where", "message", "evidence")) or f["severity"] not in SEV:
+                raise ValueError("検出の形が違う")
+        return d
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit("報告書を読めません: %s (%s)" % (p, e))
+
+
+def make_share(paths, out, hosts=(), words=(), evidence=True):
+    reports = [load_report(p) for p in paths]
+    mask = Mask(reports, hosts, words)
+    rows, local, no = [], [], 0
+    parts = []
+    for d in reports:
+        gaps = [mask.text(re.sub(r"(照合できない\([^)]*\)|ファイル|フォルダ|未検査|ログ|検査|まで): .*$", lambda m: m.group(0) if m.group(1).startswith("照合") else m.group(1) + ": <場所>", g), True) for g in d["not_checked"]]
+        parts.append({"title": clean(d["title"], 80), "created_at": clean(str(d.get("created_at", "")), 40), "version": clean(str(d.get("version", "")), 20),
+                      "facts": {k: mask.text(str(v), True) for k, v in d["facts"].items() if k in SEND_FACTS}, "not_checked": gaps})
+        for f in sorted(d["findings"], key=lambda f: SEV[f["severity"]]):
+            no += 1
+            c, ev = f["category"], f["evidence"]
+            if c == "管理者":
+                where = f["where"] if f["where"].startswith("ID=") else mask.token("ユーザー", f["where"])
+                ev = " ".join(re.findall(r"登録 [\d-]{10}", ev))
+            else:
+                where = f["where"] if FIXED_WHERE.match(f["where"]) else mask.text(f["where"])
+            keep = c == "スパムによくある言葉" or c in LOG_KINDS or c == "管理者" or c in ("暗号化の疑い", "照合できないコード")
+            row = {"no": no, "severity": f["severity"], "category": clean(c, 60), "where": where, "message": mask.text(f["message"], True),
+                   "evidence": mask.text(ev, keep) if evidence else ""}
+            if re.fullmatch(r"[0-9a-f]{64}", str(f.get("sha256", ""))):
+                row["sha256"] = f["sha256"]
+            rows.append(row)
+            local.append((no, f["severity"], c, f["where"]))
+    data = {"format": "cleanmig-share", "format_version": 1, "tool_version": VERSION, "reports": parts, "findings": rows}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "send.json").write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", "utf-8")
+    esc = lambda s: re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", str(s))
+    md = ["# 送る内容の確認", "", "`send.json` に入っているものは、これで全部です。**送る前に最後まで目を通してください。**", "",
+          "伏せたもの: このサイトの名前、メールアドレス、電話番号、IPアドレス、管理者名、独自テーマの名前、パスワードや鍵、日本語の本文。",
+          "残したもの: ファイルの場所、プラグインの名前、怪しい部分の抜き書き(1件あたり最大160字ほど)、ほかのサイトの名前、ファイルの指紋(SHA-256)。", "",
+          "**自動の置き換えなので、漏れることがあります。** 残っていたら `--hide 言葉` を付けて作り直します。抜き書きを全部外すには `--no-evidence` を付けます(判断できない件数は増えます)。", ""]
+    if mask.guess:
+        md += ["> **このサイトの名前が分からないため、伏せていません。** `--own-host example.com` を付けて作り直してください。", ""]
+    for p in parts:
+        md += ["## " + esc(p["title"]), ""] + ["- %s: %s" % (esc(k), esc(v)) for k, v in p["facts"].items()] + ["- 調べられなかったこと: " + esc(g) for g in p["not_checked"]] + [""]
+    md += ["## 検出(%d件)" % len(rows), "", "| 番号 | 重要度 | 種別 | 場所 | 内容 | 抜き書き |", "|---|---|---|---|---|---|"]
+    md += ["| %d | %s | %s | %s | %s | %s |" % tuple(esc(r[k]) if k != "no" else r[k] for k in ("no", "severity", "category", "where", "message", "evidence")) for r in rows]
+    (out / "send-preview.md").write_text("\n".join(md) + "\n", "utf-8")
+    keep = ["# 番号と元の場所の対応表", "", "**これは送らないでください。** 判定が番号で返ってきたときに、どのファイルかを調べるためのものです。", "",
+            "| 番号 | 重要度 | 種別 | 元の場所 |", "|---|---|---|---|"] + ["| %d | %s | %s | %s |" % (n, s, esc(c), esc(w)) for n, s, c, w in local]
+    (out / "keep-local.md").write_text("\n".join(keep) + "\n", "utf-8")
+    print("検出 %d件を、名前や連絡先を伏せてまとめました(まだどこにも送っていません)" % len(rows))
+    print("  送るもの      : %s" % (out / "send.json"))
+    print("  先に目を通す  : %s" % (out / "send-preview.md"))
+    print("  送らずに保管  : %s" % (out / "keep-local.md"))
+    if mask.guess:
+        print("注意: サイトの名前が分からず、伏せていません。--own-host example.com を付けて作り直してください")
+    return 0
+
+
+def cmd_share(a):
+    return make_share(a.report, safe_out(a.out), a.own_host, a.hide, not a.no_evidence)
+
+
+def cmd_check(a):
+    """検査から、送るファイル作りまで。途中の終了コードにかかわらず、できるところまで進める。"""
+    out = safe_out(a.out, Path(a.root).resolve())
+    print("[1/4] ファイルとDBを調べる")
+    codes = [main(["scan", a.root, "--out", str(out / "scan")] + (["--sql", a.sql] if a.sql else []) + (["--offline"] if a.offline else []))]
+    reports = [out / "scan/report.json"]
+    if a.logs:
+        print("[2/4] アクセスログを調べる")
+        codes.append(main(["logs", *a.logs, "--scan", str(reports[0]), "--out", str(out / "logs")]))
+        reports.append(out / "logs/report.json")
+    else:
+        print("[2/4] アクセスログ: 指定がないので飛ばす(--logs)")
+    print("[3/4] まとめる")
+    main(["summary", "--scan", str(reports[0]), "--out", str(out)] + (["--logs", str(reports[1])] if a.logs else []))
+    print("[4/4] 見てもらうためのファイルを作る")
+    make_share(reports, out / "share", a.own_host, a.hide)
+    return 1 if 1 in codes else 2 if 2 in codes or not a.logs else 0
 
 
 # ---------------------------------------------------------------- DNS
@@ -2347,6 +2537,21 @@ def main(argv=None):
     m.add_argument("--logs", metavar="REPORT_JSON")
     m.add_argument("--out", required=True)
     m.set_defaults(fn=cmd_summary)
+    k = sub.add_parser("check", help="scan から share までを続けて行う")
+    k.add_argument("root", help="手元に取った公開フォルダのコピー")
+    k.add_argument("--sql", help="DBダンプ(.sql / .sql.gz)")
+    k.add_argument("--logs", action="append", default=[], metavar="PATH", help="アクセスログのファイルかフォルダ")
+    k.add_argument("--offline", action="store_true", help="公式チェックサムを取りに行かない")
+    k.add_argument("--out", required=True)
+    k.set_defaults(fn=cmd_check)
+    h = sub.add_parser("share", help="見てもらうために、名前や連絡先を伏せた結果を作る(送信はしない)")
+    h.add_argument("report", nargs="+", metavar="REPORT_JSON", help="scan / logs の report.json")
+    h.add_argument("--no-evidence", action="store_true", help="抜き書きを全部外す")
+    h.add_argument("--out", required=True)
+    h.set_defaults(fn=cmd_share)
+    for x in (k, h):
+        x.add_argument("--own-host", action="append", default=[], help="伏せるサイト名 例 example.com(DBがあれば自動で分かる)")
+        x.add_argument("--hide", action="append", default=[], metavar="WORD", help="ほかに伏せたい言葉(会社名など)")
     e = sub.add_parser("export", help="再構築したWordPressを静的ファイルへ書き出す")
     e.add_argument("--origin", required=True, help="手元のWordPress 例 http://127.0.0.1:8080")
     e.add_argument("--host", help="WordPressに設定した管理側ホスト名 例 cms.example.com")

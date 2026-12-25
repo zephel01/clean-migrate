@@ -80,6 +80,7 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 | `summary` | `scan` と `logs` の結果 | `--out` のまとめだけ | なし |
 | `dns` | 指定したドメインの、外から見えるDNS(`--zone-file` を付けると、Cloudflareから書き出したファイルも) | `--out` のレポートと、今のDNSの控え | cloudflare-dns.com(調べる名前だけを送る)。`--ct` を付けるとcrt.sh(ドメイン名を送る) |
 | `cert` | 指定したホストの証明書と、トップページの応答の見出し | `--out` のレポートだけ | 指定したホストだけ |
+| `check` / `share` | 上の `scan` と `logs` と同じ。`share` は `report.json` だけ | `--out` の中だけ | `scan` と同じ。`share` は接続しない |
 | `export` | 指定したWordPressのページ | `--out` の空フォルダ | `--origin` に指定した1か所だけ |
 | `gate` | 公開予定のフォルダ | `--out` のレポートだけ | なし |
 | `deploy` | 公開予定のフォルダ | `--work` に版の控え | 予行: npm(cf CLIの取得)。`--apply`: Cloudflare または AWS |
@@ -116,6 +117,28 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 `gate` でHIGHが残っていると `deploy` は公開しません。心当たりのある外部スクリプトは `--allow-host` で1つずつ許可します。
 
+## ほかの人に見てもらう
+
+検査から、見てもらうためのファイル作りまでを1回で行えます。**このコマンドは、結果をどこにも送りません。**
+
+```bash
+python3 tool/cleanmig.py check ./backup/public_html --sql ./backup/db.sql.gz --logs ./backup/logs --own-host example.com --out ./reports
+```
+
+`reports/share/` に3つできます。
+
+| ファイル | 使い方 |
+|---|---|
+| `send-preview.md` | **先に目を通す。** 渡す内容が全部載っている |
+| `send.json` | 相手に渡す |
+| `keep-local.md` | **渡さない。** 番号と元の場所の対応表 |
+
+サイト名、メールアドレス、電話番号、IPアドレス、管理者名、独自テーマの名前、パスワードや鍵、日本語の本文は伏せます。ファイルの場所、プラグイン名、怪しい部分の抜き書き、ほかのサイトの名前、ファイルの指紋(SHA-256)は残ります。自動の置き換えなので、**漏れがないかは人が確かめてください。** 残っていたら `--hide 言葉` を付けて作り直します。
+
+相手が誰でも、サーバーやWordPressのパスワード、バックアップそのものは渡さないでください。公開のIssueに貼るのは、`send.json` ではなく `share.txt` です。
+
+## 終了コード
+
 `scan` / `logs` / `dns` / `cert` / `gate` の終了コード: 0=検出なし、1=HIGHかMEDIUMあり、2=検出なしだが未検査あり。
 
 詳しい手順は [移行手順書](docs/migration-guide.ja.md) にあります。お名前.comとConoHaの契約の移し忘れを防ぐ表と、ドメインを移管する順番は [契約の棚卸し](docs/service-inventory.ja.md) にまとめました。
@@ -139,6 +162,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 | アクセスログの調査 | WordPress 7.2とApacheで実際に作ったログ、擬似ログ100万行で確認。**レンタルサーバーの実物のログでは未確認** |
 | 切り替え前のDNSの確認(`dns`) | 実在するドメインの読み取りと、架空の設定での判定を確認。**実際の切り替えには未使用** |
 | 証明書の確認(`cert`) | 実在するサイトと、期限切れなどの試験用サイトで確認 |
+| 名前や連絡先を伏せる(`share`) | 架空のデータで確認。**実際のサイトでは未確認** |
 | 自分のPCだけで使うWordPress(`cms/local.yaml`) | Docker(Linux)で、旧DBの取り込みから静的化、公開前検査まで確認。MacとWindowsは未確認 |
 | 隔離コンテナでの検査 | 実機(Ubuntu)で確認 |
 | Cloudflareへの公開、Access、Tunnelの奥のWordPress | 実環境で確認 |
