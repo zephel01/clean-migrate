@@ -160,6 +160,8 @@ python3 tool/cleanmig.py deploy work/dist-preview --name my-site-preview --worke
 
 ## 6. DNSを切り替える
 
+できあがりのDNSの形、WAF、ConoHaとお名前.comで違うところは、[DNSと証明書をどうするか](dns-and-certificates.ja.md)にまとめています。先に目を通してください。
+
 **2回に分けます。** 一度にやると、不具合が出たときに原因が分かりません。ドメインの移管は要りません。変えるのは「ネームサーバー」だけです。
 
 始める前に、[契約の棚卸し](service-inventory.ja.md)で、転送サービスや古いオプションの移し忘れがないかを確かめてください。あとでドメインを移管するときの順番も、そこにあります。
@@ -273,7 +275,7 @@ python3 tool/cleanmig.py deploy work/dist --name my-site --domain www.example.co
 - [ ] サイトが新しいほうになった(シークレットウィンドウと、スマホの回線で確かめる)
 - [ ] もう一度 `cert` を実行し、HIGHがない。発行元が新しくなった
 - [ ] メールの送信と受信ができる
-- [ ] もう一方の住所(`www` あり / なし)から来た人も開ける。開けなければ、Cloudflareの「ルール」でリダイレクトを作る
+- [ ] もう一方の住所(`www` あり / なし)から来た人も開ける。そのままでは開けないので、[もう一方からの転送](dns-and-certificates.ja.md#www-あり・なしの両方を用意する)を作る
 
 **違ったら**: 控えたWebの行を元に戻します。ただし、2でHIGHが出ていたサーバーには戻しません。
 

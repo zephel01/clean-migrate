@@ -27,12 +27,14 @@ import os
 import platform
 import posixpath
 import re
+import shlex
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2187,6 +2189,359 @@ def external_hosts(data):
     return [h for h in map(host_of, p.scripts) if h], [h for h in map(host_of, p.frames) if h]
 
 
+# ---------------------------------------------------------------- carry
+
+CARRY_TYPES = {"post", "page", "attachment", "nav_menu_item", "wp_block"}
+CARRY_TAX = {"category", "post_tag", "nav_menu", "post_format"}
+CARRY_META = re.compile(r"^(_thumbnail_id|_wp_attached_file|_wp_attachment_image_alt|_menu_item_(type|menu_item_parent|object_id|object|target|classes|xfn|url))$")
+CARRY_STATUS = {"publish", "draft", "private", "future", "pending"}
+CARRY_EXT = re.compile(r"\.(jpe?g|png|gif|webp|avif|bmp|ico|heic|pdf|mp[34]|m4[av]|mov|webm|ogg|wav|docx?|xlsx?|pptx?|csv|txt|vtt)$", re.I)
+CARRY_MAGIC = {
+    "jpg": (b"\xff\xd8\xff",), "jpeg": (b"\xff\xd8\xff",), "png": (b"\x89PNG\r\n\x1a\n",), "gif": (b"GIF87a", b"GIF89a"), "bmp": (b"BM",),
+    "ico": (b"\0\0\1\0", b"\x89PNG"), "pdf": (b"%PDF-",), "webm": (b"\x1a\x45\xdf\xa3",), "ogg": (b"OggS",), "webp": (b"RIFF",), "wav": (b"RIFF",),
+    "mp3": (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa"),
+    **{e: (b"PK\x03\x04",) for e in ("docx", "xlsx", "pptx")}, **{e: (b"\xd0\xcf\x11\xe0",) for e in ("doc", "xls", "ppt")}}
+CARRY_FTYP = {"mp4", "m4a", "m4v", "mov", "avif", "heic"}
+SHORTCODE = re.compile(r"\[(?!caption|gallery|audio|video|embed|playlist)([a-z][\w-]+)(?:\s+[\w-]+=[^\]]*)\]", re.I)
+EMBED_JS = {"platform.twitter.com", "platform.x.com", "www.instagram.com", "www.tiktok.com"}
+EMBED_FRAME = re.compile(r"^(?:www\.youtube(?:-nocookie)?\.com|player\.vimeo\.com|open\.spotify\.com|w\.soundcloud\.com|maps\.google\.(?:com|co\.jp)|www\.google\.(?:com|co\.jp)|calendar\.google\.com|docs\.google\.com|embed\.nicovideo\.jp|hatenablog-parts\.com|note\.com)$")
+HTML_TAG = re.compile(r"""<(/?)([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>""")
+HTML_ATTR = re.compile(r"""([^\s"'>/=]+)(\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>]+))?""")
+DROP_WHOLE = re.compile(r"<(script|object|applet|form|frameset|template|svg|math|style)\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
+DROP_TAG = {"script", "object", "applet", "form", "embed", "base", "meta", "link", "frame", "frameset", "input", "button", "textarea", "select", "option", "template", "svg", "math", "animate", "set", "use", "foreignobject",
+            "style", "noscript", "title", "xmp", "noembed", "noframes", "plaintext", "html", "head", "body"}  # 後ろの行は、中の文字の読み方が変わる要素
+WP_COMMENT = re.compile(r"<!--\s*(?:/?wp:[a-z][^<>]*?|more[^<>]*?|nextpage|noteaser)\s*/?-->")
+LOOSE = re.compile(HTML_TAG.pattern + r"|<!--[^<>]*?-->|<(?=[a-zA-Z/!?])")
+HIDDEN_LINK = re.compile(r"<(div|span|p|ul|section)\b[^>]{0,300}(?:display\s*:\s*none|visibility\s*:\s*hidden|(?:left|top|text-indent)\s*:\s*-\d{3,}(?:px|em)|font-size\s*:\s*0(?![.\d]))[^>]*>(?:(?!<\1\b|</\1>).)*?<a\s[^>]*https?:(?:(?!<\1\b|</\1>).)*</\1>", re.I | re.S)
+URL_ATTR = {"href", "src", "action", "formaction", "poster", "background", "xlink:href", "data", "cite", "longdesc", "srcset"}
+
+
+def bad_url(v):
+    v = re.sub(r"[\x00-\x20\u200b]+", "", html.unescape(v)).lower()
+    return bool(re.match(r"(?:javascript|vbscript|livescript|mocha|data:(?!image/(?:png|jpe?g|gif|webp)))", v))
+
+
+class StillActive(HTMLParser):
+    """掃除したあとの確認。ブラウザに近い読み方で、動くものが残っていないかを見る。"""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.bad = False
+
+    def handle_starttag(self, tag, attrs):
+        d = {k: v or "" for k, v in attrs}
+        host = host_of(d.get("src", "")) or ""
+        if tag == "script":
+            self.bad |= host not in EMBED_JS
+        elif tag == "iframe":
+            self.bad |= not EMBED_FRAME.match(host) or "srcdoc" in d
+        elif tag in DROP_TAG:
+            self.bad = True
+        self.bad |= any(k.startswith("on") or (k in URL_ATTR and bad_url(v)) for k, v in d.items())
+
+    handle_startendtag = handle_starttag
+
+
+def clean_html(text, log):
+    """本文から動くものを取り除く。迷うものは残さない。log(種類, 抜き書き)"""
+    keep = []
+
+    def whole(m):
+        if m.group(1).lower() == "script":
+            tag = HTML_TAG.match(m.group())
+            src = re.search(r"""\ssrc\s*=\s*["']?([^"'\s>]+)""", tag.group(3), re.I) if tag else None
+            if src and host_of(html.unescape(src.group(1))) in EMBED_JS and not re.sub(r"</?script[^>]*>", "", m.group(), flags=re.I).strip():
+                keep.append('<script async src="%s"></script>' % html.escape(html.unescape(src.group(1)), quote=True))
+                return "\x01%d\x01" % (len(keep) - 1)
+        log({"script": "スクリプト", "form": "送信フォーム"}.get(m.group(1).lower(), "埋め込みの部品"), m.group())
+        return ""
+
+    def tag(m):
+        end, name, attrs = m.group(1), m.group(2).lower(), m.group(3)
+        if name in DROP_TAG:
+            if not end:
+                log("埋め込みの部品", m.group())
+            return ""
+        if end:
+            return m.group()
+        if name == "iframe":
+            src = re.search(r"""\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", attrs, re.I)
+            url = html.unescape(next((g for g in src.groups() if g), "")) if src else ""
+            if not EMBED_FRAME.match(host_of(url) or "") or re.search(r"\ssrcdoc\b", attrs, re.I):
+                log("外部ページの埋め込み", m.group())
+                return "\x02"
+
+        def attr(a):
+            k = a.group(1).lower()
+            v = (a.group(2) or "").split("=", 1)[-1].strip().strip("\"'")
+            if k.startswith("on") or k in ("srcdoc", "formaction") or (k in URL_ATTR and bad_url(v)):
+                log("動く属性", a.group())
+                return ""
+            return a.group()
+        new = HTML_ATTR.sub(attr, attrs)
+        return m.group() if new == attrs else "<%s%s>" % (m.group(2), new)
+
+    def php(m):
+        log("PHPのコード", m.group())
+        return ""
+
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]", "", text)
+    text = re.sub(r"<\?(?:php\b|=).*?(?:\?>|\Z)", php, text, flags=re.I | re.S)
+    before = None
+    while before != text:  # 取り除いた結果、つながって新しいタグになるものがなくなるまで
+        before = text
+        text = re.sub(r"<!--.*?(?:--!?>|\Z)", lambda m: m.group() if WP_COMMENT.fullmatch(m.group()) else "", text, flags=re.S)
+        text = DROP_WHOLE.sub(whole, text)
+        text = HTML_TAG.sub(tag, text)
+        text = re.sub(r"\x02(?:\s*</iframe\s*>)?", "", text, flags=re.I)
+
+    def hidden(m):
+        log("見えないリンク", m.group())
+        return ""
+    text = HIDDEN_LINK.sub(hidden, text)
+    text = LOOSE.sub(lambda m: "&lt;" if m.group() == "<" else m.group(), text)  # 閉じていないタグは、ただの文字にする
+    text = re.sub(r"\x01(\d+)\x01", lambda m: keep[int(m.group(1))], text)
+    p = StillActive()
+    p.feed(text)
+    p.close()
+    if p.bad or re.search(r"\\u003c\s*(?:script|iframe|img|svg)", text, re.I):
+        log("読み切れない書き方", text)
+        return html.escape(re.sub(r"<!--.*?-->|<[^>]*>?", "", text, flags=re.S)), True
+    return text, False
+
+
+def media_problem(rel, p):
+    """持っていける画像・文書なら None。だめなら理由。"""
+    name = rel.rsplit("/", 1)[-1]
+    if name.startswith(".") or PHP_EXT.search(name) or SERVER_EXT.search(name):
+        return "プログラムか設定"
+    if not CARRY_EXT.search(name):
+        return "画像・文書以外"
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return "読めない"
+    ext = name.rsplit(".", 1)[-1].lower()
+    if ext in CARRY_FTYP:
+        ok = data[4:8] in (b"ftyp", b"moov", b"wide", b"mdat")
+    else:
+        ok = ext not in CARRY_MAGIC or data.startswith(CARRY_MAGIC[ext])
+    if not ok:
+        return "拡張子と中身が違う"
+    if PHP_TAG.search(data) or re.search(rb"<script\s+language\s*=\s*['\"]?php", data, re.I):
+        return "中にPHPのコードがある"
+    if ext in ("txt", "csv", "vtt") and re.search(rb"<(?:script|html|iframe)\b", data, re.I):
+        return "中にHTMLがある"
+    if ext == "pdf" and re.search(rb"/(?:JavaScript|JS|Launch|EmbeddedFile)\b", data):
+        return "動く部品が入ったPDF"
+    return None
+
+
+def cmd_carry(a):
+    """新しいWordPressへ持っていけるものだけを取り出す。人が判断しなくてよいように、迷うものは置いていく。"""
+    root = Path(a.root).resolve()
+    if not root.is_dir():
+        raise SystemExit("フォルダがありません: %s" % root)
+    sql = Path(a.sql)
+    if not sql.is_file():
+        raise SystemExit("DBダンプがありません: %s" % sql)
+    out = safe_out(a.out, root)
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit("出力先が空ではありません: %s" % out)
+    cfg = next((p for p in (root / "wp-config.php", root.parent / "wp-config.php") if p.is_file()), None)
+    m = re.search(rb"\$table_prefix\s*=\s*['\"](\w+)['\"]", cfg.read_bytes()) if cfg else None
+    prefix = a.prefix or (m.group(1).decode() if m else None)
+    tables = {}
+    print("[1/3] DBを読む")
+    try:
+        with (gzip.open if sql.name.endswith(".gz") else open)(sql, "rb") as fh:
+            data = fh.read()
+        for t, row in parse_dump(data):
+            if t != "!":
+                tables.setdefault(t, []).append(row)
+    except (ValueError, EOFError, OSError) as e:
+        raise SystemExit("DBダンプを最後まで読めませんでした。取り直してください: %s" % e)
+    found = sorted(t[:-7] for t in tables if t.endswith("options") and t[:-7] + "posts" in tables)
+    if prefix is None and len(found) == 1:
+        prefix = found[0]
+    if prefix not in found:
+        raise SystemExit("DBの中のどのWordPressか分かりません。--prefix で指定してください(候補: %s)" % (", ".join(found) or "なし"))
+
+    def rows(t):
+        return [{k: (v or b"").decode("utf-8", "replace") for k, v in r.items()} for r in tables.get(prefix + t, [])]
+    opts = {r["option_name"]: r["option_value"] for r in rows("options") if "option_name" in r}
+    base = opts.get("home") or opts.get("siteurl") or ""
+    own = {h for h in (host_of(opts.get("home", "")), host_of(opts.get("siteurl", ""))) if h}
+    if not own:
+        raise SystemExit("DBからサイトのURLを読めませんでした")
+    terms = {r["term_id"]: r for r in rows("terms")}
+    tt = {r["term_taxonomy_id"]: {**terms.get(r["term_id"], {"name": "", "slug": ""}), **r} for r in rows("term_taxonomy")}
+    rel_of, metas, comments = {}, {}, {}
+    for r in rows("term_relationships"):
+        rel_of.setdefault(r["object_id"], []).append(r["term_taxonomy_id"])
+    for r in rows("postmeta"):
+        if CARRY_META.match(r["meta_key"]):
+            metas.setdefault(r["post_id"], []).append((r["meta_key"], r["meta_value"]))
+    for r in rows("comments"):
+        if r.get("comment_approved") == "1" and r.get("comment_type") in ("", "comment"):
+            comments.setdefault(r["comment_post_ID"], []).append(r)
+    users = {r["ID"]: r for r in rows("users")}
+
+    print("[2/3] 画像と文書を選ぶ")
+    out.mkdir(parents=True, exist_ok=True)
+    up, kept, left = root / "wp-content/uploads", set(), []
+    if up.is_dir():
+        for rel, p in walk(up, Report("carry", up)):
+            why = media_problem(rel, p)
+            if why:
+                if not (why == "プログラムか設定" and p.name == "index.php" and p.stat().st_size < 100):
+                    left.append((why, rel))
+                continue
+            rel = unicodedata.normalize("NFC", rel)  # macOSでは「が」などの表し方が変わり、DBの名前と合わなくなる
+            dest = out / "uploads" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(p, dest)
+            kept.add(rel)
+
+    print("[3/3] 記事を選んで掃除する")
+    cut, held, skipped, items, n, used, broken, frames, parts = [], [], Counter(), [], Counter(), set(), [], set(), []
+    xml_bad = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff\ud800-\udfff]")
+    cd = lambda s: "<![CDATA[" + xml_bad.sub("", s).replace("]]>", "]]]]><![CDATA[>") + "]]>"
+    esc = lambda s: html.escape(xml_bad.sub("", s), quote=False)
+    plain = lambda s: re.sub(r"<[^>]*>?", "", s)
+    media = a.media_url.rstrip("/") if a.media_url else None
+    for r in sorted(rows("posts"), key=lambda r: int(r["ID"])):
+        kind, st, title = r["post_type"], r["post_status"], plain(r["post_title"])
+        if kind not in CARRY_TYPES:
+            if kind != "revision" and st not in ("auto-draft", "trash"):
+                skipped[kind] += 1
+            continue
+        if kind != "attachment" and st not in CARRY_STATUS:
+            continue
+        meta = metas.get(r["ID"], [])
+        url = ""
+        if kind == "attachment":
+            f = unicodedata.normalize("NFC", dict(meta).get("_wp_attached_file", ""))
+            if f not in kept:
+                broken.append(f or title)
+                continue
+            url = (media or base.rstrip("/") + "/wp-content/uploads") + "/" + urllib.parse.quote(f)
+        where = "%s「%s」" % (r["ID"], clean(title, 40))
+        log = lambda what, text, where=where: cut.append((where, what, clean(text, 100)))
+        body, b1 = clean_html(r["post_content"], log)
+        exc, b2 = clean_html(r["post_excerpt"], log)
+        frames.update(external_hosts(body.encode())[1])
+        spam = SPAM.search(title + " " + body)
+        away = [h for h in URL_HOST.findall(body) if h.lower() not in own and not COMMON_HOST.search(h)]
+        if kind in ("post", "page") and SHORTCODE.search(body):
+            parts.append((where, ", ".join(sorted(set(m.group(1) for m in SHORTCODE.finditer(body)))[:5])))
+        if kind in ("post", "page", "wp_block") and st in ("publish", "future") and (b1 or b2 or (spam and away)):
+            st = "draft"
+            held.append((where, "読み切れない書き方があった" if b1 or b2 else "「%s」と外部リンクがある" % clean(spam.group(), 20)))
+        u = users.get(r["post_author"])
+        used.add(r["post_author"]) if u else None
+        cats = "".join('<category domain="%s" nicename="%s">%s</category>' % (tt[t]["taxonomy"], html.escape(tt[t]["slug"]), cd(plain(tt[t]["name"])))
+                       for t in rel_of.get(r["ID"], []) if t in tt and tt[t]["taxonomy"] in CARRY_TAX)
+        ms = "".join("<wp:postmeta><wp:meta_key>%s</wp:meta_key><wp:meta_value>%s</wp:meta_value></wp:postmeta>" % (k, cd(v))
+                     for k, v in meta if not (k == "_menu_item_url" and bad_url(v)))
+        cs = ""
+        for c in comments.get(r["ID"], []) if kind in ("post", "page") else []:
+            text, bad = clean_html(c["comment_content"], log)
+            if bad or SPAM.search(text):
+                continue
+            n["comment"] += 1
+            web = c.get("comment_author_url", "")
+            cs += ("<wp:comment><wp:comment_id>%s</wp:comment_id><wp:comment_author>%s</wp:comment_author><wp:comment_author_email>%s</wp:comment_author_email>"
+                   "<wp:comment_author_url>%s</wp:comment_author_url><wp:comment_date>%s</wp:comment_date><wp:comment_date_gmt>%s</wp:comment_date_gmt>"
+                   "<wp:comment_content>%s</wp:comment_content><wp:comment_approved>1</wp:comment_approved><wp:comment_type></wp:comment_type>"
+                   "<wp:comment_parent>%s</wp:comment_parent><wp:comment_user_id>0</wp:comment_user_id></wp:comment>") % (
+                       int(c["comment_ID"]), cd(plain(c["comment_author"])), cd(c.get("comment_author_email", "")),
+                       esc("" if bad_url(web) else web), esc(c["comment_date"]), esc(c["comment_date_gmt"]), cd(text), int(c.get("comment_parent") or 0))
+        n[kind] += 1
+        items.append(
+            "<item><title>%s</title><link>%s</link><dc:creator>%s</dc:creator><guid isPermaLink=\"false\">%s</guid><description></description>"
+            "<content:encoded>%s</content:encoded><excerpt:encoded>%s</excerpt:encoded><wp:post_id>%d</wp:post_id><wp:post_date>%s</wp:post_date>"
+            "<wp:post_date_gmt>%s</wp:post_date_gmt><wp:post_modified>%s</wp:post_modified><wp:comment_status>%s</wp:comment_status><wp:ping_status>closed</wp:ping_status>"
+            "<wp:post_name>%s</wp:post_name><wp:status>%s</wp:status><wp:post_parent>%d</wp:post_parent><wp:menu_order>%d</wp:menu_order>"
+            "<wp:post_type>%s</wp:post_type><wp:post_password>%s</wp:post_password><wp:is_sticky>%d</wp:is_sticky>%s%s%s%s</item>" % (
+                cd(title), esc(base), "writer-%d" % int(r["post_author"]) if u else "", esc(r["guid"]), cd(body), cd(exc), int(r["ID"]), esc(r["post_date"]),
+                esc(r["post_date_gmt"]), esc(r["post_modified"]), esc(r["comment_status"]), cd(r["post_name"]), st, int(r["post_parent"] or 0),
+                int(r["menu_order"] or 0), kind, cd(r["post_password"]), bool(re.search(r"i:%s;[}i]" % r["ID"], opts.get("sticky_posts", ""))),
+                "<wp:attachment_url>%s</wp:attachment_url>" % esc(url) if url else "", cats, ms, cs))
+    head = ['<?xml version="1.0" encoding="UTF-8" ?>\n<rss version="2.0" xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/" '
+            'xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:wfw="http://wellformedweb.org/CommentAPI/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:wp="http://wordpress.org/export/1.2/">\n<channel>'
+            "<title>%s</title><link>%s</link><description></description><language>ja</language><wp:wxr_version>1.2</wp:wxr_version>"
+            "<wp:base_site_url>%s</wp:base_site_url><wp:base_blog_url>%s</wp:base_blog_url>" % (esc(plain(opts.get("blogname", ""))), esc(base), esc(base), esc(base))]
+    for uid in sorted(used, key=int):  # 権限、メール、パスワード、ログイン名は入れない
+        head.append("<wp:author><wp:author_id>%d</wp:author_id><wp:author_login>%s</wp:author_login><wp:author_email></wp:author_email>"
+                    "<wp:author_display_name>%s</wp:author_display_name></wp:author>" % (int(uid), cd("writer-%d" % int(uid)), cd("" if users[uid]["display_name"] == users[uid]["user_login"] else plain(users[uid]["display_name"]))))
+    slug_of = {t["term_id"]: t["slug"] for t in tt.values()}
+    for t in tt.values():
+        name, slug, desc = cd(plain(t["name"])), cd(t["slug"]), cd(plain(t.get("description", "")))
+        if t["taxonomy"] == "category":
+            head.append("<wp:category><wp:term_id>%d</wp:term_id><wp:category_nicename>%s</wp:category_nicename><wp:category_parent>%s</wp:category_parent>"
+                        "<wp:cat_name>%s</wp:cat_name><wp:category_description>%s</wp:category_description></wp:category>" % (int(t["term_id"]), slug, cd(slug_of.get(t["parent"], "")), name, desc))
+        elif t["taxonomy"] == "post_tag":
+            head.append("<wp:tag><wp:term_id>%d</wp:term_id><wp:tag_slug>%s</wp:tag_slug><wp:tag_name>%s</wp:tag_name><wp:tag_description>%s</wp:tag_description></wp:tag>" % (int(t["term_id"]), slug, name, desc))
+        elif t["taxonomy"] == "nav_menu":
+            head.append("<wp:term><wp:term_id>%d</wp:term_id><wp:term_taxonomy>nav_menu</wp:term_taxonomy><wp:term_slug>%s</wp:term_slug><wp:term_name>%s</wp:term_name></wp:term>" % (int(t["term_id"]), slug, name))
+    (out / "wordpress.xml").write_text("\n".join(head + items) + "\n</channel>\n</rss>\n", "utf-8")
+
+    # 入れ直すもの
+    sums, plugins = Checksums(offline=a.offline), []
+    active = set(re.findall(r's:\d+:"([^"]+\.php)"', opts.get("active_plugins", "")))
+    for slug in sorted({x.split("/")[0].removesuffix(".php") for x in active}):
+        s = sums.plugin_status(slug)
+        plugins.append((slug, "公式になし、または確認できない。入手元から入れ直す" if not s or not (s["closed"] or s["version"]) else
+                        "公式で配布停止。使わない" if s["closed"] else "公式から入れ直す(最新 %s)" % clean(s["version"], 20)))
+    ok = [s for s, w in plugins if w.startswith("公式から")]
+    page = {r["ID"]: plain(r["post_title"]) for r in rows("posts") if r["post_type"] == "page"}
+    md = ["# 持っていくものと、置いていくもの", "",
+          "確認の作業は要りません。迷うものは、機械が置いていくか、下書きにしています。", "",
+          "## 持っていく", "",
+          "- `wordpress.xml`: 記事 %d、固定ページ %d、画像などの登録 %d、メニューの項目 %d、コメント %d" % (n["post"], n["page"], n["attachment"], n["nav_menu_item"], n["comment"]),
+          "- `uploads/`: 画像と文書 %d個" % len(kept), "", "## 新しく入れ直す", ""]
+    md += ["- %s: %s" % (md_text(s), w) for s, w in plugins] or ["- 有効なプラグインなし"]
+    md += ["- テーマ: %s" % md_text(opts.get("stylesheet", "不明")), "", "## 新しいWordPressで設定する値", "",
+           "- サイト名: %s" % md_text(opts.get("blogname", "")), "- キャッチフレーズ: %s" % md_text(opts.get("blogdescription", "")),
+           "- パーマリンク: %s" % md_text(opts.get("permalink_structure") or "基本"),
+           "- トップページ: %s" % (("固定ページ「%s」" % md_text(page.get(opts.get("page_on_front"), "不明"))) if opts.get("show_on_front") == "page" else "最新の投稿"), ""]
+    if held:
+        md += ["## 下書きにした記事(%d件)" % len(held), "", "公開はされません。必要な記事だけ、あとで見て公開してください。", ""] + ["- %s: %s" % (md_text(w), md_text(x)) for w, x in held] + [""]
+    if cut:
+        md += ["## 本文から取り除いたもの(%d件)" % len(cut), ""] + ["- %s: %s `%s`" % (md_text(w), k, x.replace("`", "'")) for w, k, x in cut[:300]] + [""]
+    if parts:
+        md += ["## プラグインの部品が入っているページ(%d件)" % len(parts), "", "フォームなどです。プラグインを入れ直すまで動きません。`preview` では、その部分だけを隠します。", ""] + ["- %s: %s" % (md_text(w), md_text(x)) for w, x in parts] + [""]
+    md += ["## 置いていくもの", "", "- PHP、.htaccess、wp-config.php、管理者のアカウントとパスワード、プラグインの設定"]
+    md += ["- 画像置き場の中の「%s」: %d個" % (k, c) for k, c in Counter(w for w, _ in left).most_common()]
+    md += ["- 移せない種類のデータ(%s): %d件" % (md_text(k), c) for k, c in skipped.most_common()]
+    if broken:
+        md += ["- 登録はあるが、ファイルがないか持っていけない画像: %d件" % len(broken)]
+    if left:
+        md += ["", "### 画像置き場から外したファイル", ""] + ["- %s: %s" % (w, md_text(f)) for w, f in left[:300]]
+    (out / "carry.md").write_text("\n".join(md) + "\n", "utf-8")
+    if ok:
+        (out / "plugins.txt").write_text("\n".join(ok) + "\n", "utf-8")
+    # 組み立てに使う値。秘密の値は入れない
+    m = re.search(r's:18:"nav_menu_locations";a:\d+:\{([^{}]*)\}', opts.get("theme_mods_" + opts.get("stylesheet", ""), ""))
+    menus = {k: slug_of[i] for k, i in re.findall(r's:\d+:"([\w-]+)";i:(\d+);', m.group(1)) if i in slug_of} if m else {}
+    front = opts.get("show_on_front") == "page"
+    keep = ("blogname", "blogdescription", "permalink_structure", "timezone_string", "gmt_offset", "date_format", "time_format", "posts_per_page")
+    (out / "site.json").write_text(json.dumps({
+        **{k: html.unescape(plain(opts.get(k, ""))) for k in keep}, "theme": opts.get("stylesheet", ""), "hosts": sorted(own), "menus": menus,
+        "front_page": int(opts.get("page_on_front") or 0) if front else 0, "posts_page": int(opts.get("page_for_posts") or 0) if front else 0,
+        "embeds": sorted(frames)}, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    print("持っていく: 記事 %d / 固定ページ %d / 画像と文書 %d" % (n["post"], n["page"], len(kept)))
+    print("自動で外した: ファイル %d / 本文の中 %d / 下書きにした記事 %d" % (len(left), len(cut), len(held)))
+    print("取り込むファイル: %s\n内訳: %s" % (out / "wordpress.xml", out / "carry.md"))
+    return 0
+
+
+def md_text(s):
+    return re.sub(r"([\\`*_{}\[\]<>|#!])", r"\\\1", clean(s, 120))
+
+
 # ---------------------------------------------------------------- export
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2441,6 +2796,28 @@ def cmd_gate(a):
     return finish(gate(root, a.target, a.allow_host, a.forbid, a.own_host), safe_out(a.out, root))
 
 
+def need_login():
+    """Cloudflareに入っていなければ、時間のかかる作業の前に止める。"""
+    r = subprocess.run(["npx", "--yes", CF_CLI, "auth", "whoami"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "DO_NOT_TRACK": "1"})
+    if re.search(r'"authenticated"\s*:\s*false', r.stdout):
+        raise SystemExit("Cloudflareにログインしていません。先に次を実行し、使うアカウントかを確かめてください:\n  npx %s auth login\n  npx %s auth whoami" % (CF_CLI, CF_CLI))
+
+
+def confirm_live(host, index, tries=12, wait=5):
+    """公開した住所を開き、いま出したものと同じかを見る。住所の打ち間違いに気づくため。"""
+    want = index.read_bytes()
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request("https://%s/" % host, headers={"User-Agent": UA, "Cache-Control": "no-cache"}), timeout=15) as r:
+                if r.read(len(want) + 1) == want:
+                    return True
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        if i + 1 < tries:
+            time.sleep(wait)
+    return False
+
+
 def cmd_deploy(a):
     root = Path(a.dist).resolve()
     if not root.is_dir():
@@ -2464,6 +2841,8 @@ def cmd_deploy(a):
     if rep.counts()["HIGH"]:
         print("HIGH が残っているため、公開しません。")
         return 1
+    if a.target == "cloudflare" and a.apply:
+        need_login()
     release = work / ("release-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
     site = release / "site"
     shutil.copytree(root, site)
@@ -2510,8 +2889,161 @@ def cmd_deploy(a):
             run(inv(o["DistributionId"]))
             print("DNSの向き先: %s" % o["DistributionDomain"])
     print(("公開しました: " if a.apply else "予行が終わりました: ") + where)
+    for h in [h for h in a.own_host if a.apply and a.workers_dev and h.endswith(".workers.dev")]:
+        print("開けるかを確かめています(1分ほど): https://%s/" % h)
+        if confirm_live(h, site / "index.html"):
+            print("いま公開したものと同じ内容が見えています")
+        else:
+            print("確かめられませんでした。上のCloudflareの表示にあるURLと、https://%s/ が同じかを見てください。違うなら、サブドメインの指定が間違っています" % h)
     print("この版の控え: %s" % release)
     return 0
+
+
+# ---------------------------------------------------------------- preview
+
+HIDE_PARTS = """<?php
+// 入れ直していないプラグインの部品([contact-form-7 id="1"] など)が、文字のまま出ないようにする
+add_filter('the_content', function ($c) {
+    return preg_replace_callback('/\\[([a-z][\\w-]+)(?:\\s+[\\w-]+=[^\\]]*)\\](?:\\s*\\[\\/\\1\\])?/i', function ($m) { return shortcode_exists($m[1]) ? $m[0] : ''; }, $c);
+}, 9);
+// 静的サイトでは動かない検索欄を出さない
+add_filter('get_search_form', '__return_empty_string');
+add_filter('render_block_core/search', '__return_empty_string');
+"""
+IMPORT_HOOK = 'WP_CLI::add_wp_hook("http_request_host_is_external", "__return_true");'  # 手元のコンテナから画像を受け取るため
+
+
+def cmd_preview(a):
+    """手元のコピーから、暫定の公開まで。carry → DockerのWordPress → export → gate → deploy を続けて行う。"""
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}[a-z0-9]", a.name):
+        raise SystemExit("--name は英小文字・数字・ハイフンで指定してください")
+    if not a.subdomain:
+        print("Cloudflareの画面の「Workers & Pages」に出ている「Your subdomain」を入れてください。")
+        a.subdomain = input("〇〇.workers.dev の 〇〇: ")
+    a.subdomain = a.subdomain.strip().lower().removeprefix("https://").strip("/").removesuffix(".workers.dev")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", a.subdomain):
+        raise SystemExit("--subdomain は workers.dev の前に付く名前だけを指定してください 例 my-account")
+    compose = Path(__file__).resolve().parent.parent / "cms/local.yaml"
+    if not compose.is_file():
+        raise SystemExit("cms/local.yaml がありません。リポジトリごと取得してください")
+    if not shutil.which("docker"):
+        raise SystemExit("docker がありません。Docker Desktop などを入れて起動してください")
+    out = safe_out(a.out, Path(a.root).resolve())
+    project, local = "cleanmig-" + a.name, "http://localhost:%d" % a.port
+    have = subprocess.run(["docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project=" + project], capture_output=True, text=True)
+    if have.returncode:
+        raise SystemExit("docker に接続できません。起動しているか確かめてください: %s" % have.stderr.strip())
+    if have.stdout.strip():
+        raise SystemExit("同じ名前のWordPressが手元に残っています。作り直すなら、先に消してください(中の記事も消えます):\n  docker compose -p %s down -v" % project)
+
+    if a.apply:
+        need_login()
+    print("== 1/5 持っていくものを選ぶ")
+    main(["carry", a.root, "--sql", a.sql, "--media-url", "http://wordpress/carry-in", "--out", str(out / "carry")]
+         + (["--prefix", a.prefix] if a.prefix else []) + (["--offline"] if a.offline else []))
+    site = json.loads((out / "carry/site.json").read_text("utf-8"))
+
+    def private(name, text):
+        with os.fdopen(os.open(out / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return out / name
+    secret = os.urandom(16).hex()
+    env = private("local.env", "DB_PASSWORD=%s\nPORT=%d\n" % (os.urandom(16).hex(), a.port))
+    dc = ["docker", "compose", "-p", project, "--env-file", str(env), "-f", str(compose)]
+
+    def do(args, must=True, **kw):
+        r = subprocess.run(dc + args, capture_output=True, text=True, **({} if "input" in kw else {"stdin": subprocess.DEVNULL}), **kw)
+        if r.returncode and must:
+            raise SystemExit("失敗しました: %s\n%s" % (" ".join(args[:7]), (r.stderr or r.stdout)[-1500:]))
+        return r
+
+    def wp(*args, **kw):
+        return do(["run", "--rm", "-T", "cli", "wp", *args], **kw)
+
+    print("== 2/5 手元のDockerにWordPressを新しく作る(初回は数分かかる)")
+    do(["up", "-d", "--wait", "db", "wordpress"])
+    for _ in range(60):
+        if do(["exec", "-T", "wordpress", "sh", "-c", "test -f wp-config.php && test -f wp-settings.php"], must=False).returncode == 0:
+            break
+        time.sleep(1)
+    wp("core", "install", "--url=" + local, "--title=" + (site["blogname"] or a.name), "--admin_user=editor", "--admin_email=editor@example.com",
+       "--skip-email", "--prompt=admin_password", input=secret + "\n")
+    login = private("local-login.txt", "%s/wp-admin/\nユーザー名: editor\nパスワード: %s\n" % (local, secret))
+    notes = ["プラグインの部品(フォームなど)が入ったページは、その部分を隠した"] if "## プラグインの部品" in (out / "carry/carry.md").read_text("utf-8") else []
+    if wp("language", "core", "install", "ja", "--activate", must=False).returncode:
+        notes.append("日本語の言語ファイルを入れられなかった")
+    old = wp("post", "list", "--post_type=post,page", "--post_status=any", "--format=ids").stdout.split()
+    if old:
+        wp("post", "delete", *old, "--force")
+    if not (SLUG.match(site["theme"]) and wp("theme", "install", site["theme"], "--activate", must=False).returncode == 0):
+        notes.append("テーマ「%s」は公式から入れられないので、標準のテーマで出す" % clean(site["theme"], 60))
+    wp("language", "theme", "install", "--all", "ja", must=False)
+    wp("rewrite", "structure", site["permalink_structure"])
+    for k in ("blogdescription", "timezone_string", "gmt_offset", "date_format", "time_format", "posts_per_page"):
+        if site[k]:
+            wp("option", "update", k, site[k], must=False)
+
+    print("== 3/5 記事と画像を入れる")
+    wp("plugin", "install", "wordpress-importer", "--activate")
+    do(["cp", str(out / "carry/wordpress.xml"), "wordpress:/var/www/html/carry-in.xml"])
+    if (out / "carry/uploads").is_dir():
+        do(["cp", str(out / "carry/uploads"), "wordpress:/var/www/html/carry-in"])
+    do(["exec", "-T", "wordpress", "sh", "-c", "chown -R www-data:www-data carry-in carry-in.xml; true"])
+    r = wp("import", "carry-in.xml", "--authors=create", "--exec=" + IMPORT_HOOK, must=False)
+    (out / "import.log").write_text(r.stdout + r.stderr, "utf-8")
+    # 元と同じ場所に、同じ名前で置く。本文の画像のURLを書き換えなくて済む
+    do(["exec", "-T", "wordpress", "sh", "-c", "[ ! -d carry-in ] || cp -a carry-in/. wp-content/uploads/; rm -rf carry-in carry-in.xml; mkdir -p wp-content/mu-plugins; cat > wp-content/mu-plugins/hide-parts.php"], input=HIDE_PARTS)
+    do(["cp", str(compose.parent / "away.php"), "wordpress:/var/www/html/wp-content/mu-plugins/away.php"])
+    do(["exec", "-T", "wordpress", "sh", "-c", "chown -R root:root wp-content/mu-plugins; chmod 755 wp-content/mu-plugins; chmod 644 wp-content/mu-plugins/*"])
+    failed = re.findall(r"Failed to import[^\n]*", r.stdout + r.stderr)
+    if r.returncode or failed:
+        notes.append("取り込めなかったものがある(%d件)。import.log を見る" % max(1, len(failed)))
+    wp("plugin", "uninstall", "wordpress-importer", "--deactivate")
+    for h in site["hosts"]:
+        for sc in ("https", "http"):
+            wp("search-replace", "%s://%s" % (sc, h), local, "--skip-columns=guid", must=False)
+    is_page = lambda i: i and wp("post", "get", str(i), "--field=post_type", must=False).stdout.strip() == "page"
+    if is_page(site["front_page"]):
+        wp("option", "update", "page_on_front", str(site["front_page"]))
+        wp("option", "update", "show_on_front", "page")
+    if is_page(site["posts_page"]):
+        wp("option", "update", "page_for_posts", str(site["posts_page"]))
+    for loc, slug in site["menus"].items():
+        wp("menu", "location", "assign", slug, loc, must=False)
+    # 静的サイトでは動かないので、コメントの受け付けを止める
+    ids = wp("post", "list", "--post_type=post,page", "--post_status=any", "--comment_status=open", "--format=ids", must=False).stdout.split()
+    for i in range(0, len(ids), 200):
+        wp("post", "update", *ids[i:i + 200], "--comment_status=closed", must=False)
+    wp("option", "update", "default_comment_status", "closed")
+    wp("rewrite", "flush")
+
+    print("== 4/5 静的ファイルにして検査する")
+    host, dist = "%s.%s.workers.dev" % (a.name, a.subdomain), out / "dist"
+    main(["export", "--origin", local, "--public", "https://" + host, "--out", str(dist)])
+    allow, forbid = sorted(EMBED_JS) + site["embeds"], "localhost:%d" % a.port
+    rep = gate(dist, allow_hosts=allow, forbid=[forbid], own=[host])
+    finish(rep, out / "gate")
+
+    print("== 5/5 暫定の公開")
+    go = ["deploy", str(dist), "--name", a.name, "--workers-dev", "--own-host", host, "--forbid", forbid, "--work", str(out / "release")]
+    for h in allow:
+        go += ["--allow-host", h]
+    if a.account_id:
+        go += ["--account-id", a.account_id]
+    code = 0
+    if rep.counts()["HIGH"]:
+        code = 1
+        print("HIGHが残っているため、公開しません。%s を見てください" % (out / "gate/report.md"))
+    elif a.apply:
+        code = main(go + ["--apply"])
+        if code == 0:
+            print("暫定のURL: https://%s/ (知っていれば誰でも開ける。検索エンジンには載せない設定)" % host)
+    else:
+        print("外には、まだ何も出していません。手元の表示を見て、よければ次を実行してください:\n  python3 %s %s --apply" % (shlex.quote(sys.argv[0]), shlex.join(go)))
+    print("\n手元のWordPress: %s/ (ログインの情報は %s)" % (local, login))
+    for x in notes + ["自動で外したものの内訳は %s" % (out / "carry/carry.md")]:
+        print("- " + x)
+    return code
 
 
 def main(argv=None):
@@ -2556,6 +3088,26 @@ def main(argv=None):
     for x in (k, h):
         x.add_argument("--own-host", action="append", default=[], help="伏せるサイト名 例 example.com(DBがあれば自動で分かる)")
         x.add_argument("--hide", action="append", default=[], metavar="WORD", help="ほかに伏せたい言葉(会社名など)")
+    y = sub.add_parser("carry", help="新しいWordPressへ持っていける記事と画像だけを、自動で取り出す")
+    y.add_argument("root", help="手元に取った公開フォルダのコピー")
+    y.add_argument("--sql", required=True, help="DBダンプ(.sql / .sql.gz)")
+    y.add_argument("--media-url", metavar="URL", help="旧サイトがもう見えないとき、取り出した uploads を置いた場所。画像の登録に使う 例 https://new.example.net/carry-in")
+    y.add_argument("--prefix", help="DBの表の接頭辞(wp-config.php がないとき) 例 wp_")
+    y.add_argument("--offline", action="store_true", help="プラグインの配布状況を公式に問い合わせない")
+    y.add_argument("--out", required=True)
+    y.set_defaults(fn=cmd_carry)
+    v = sub.add_parser("preview", help="手元のコピーから暫定の公開まで(carry、DockerのWordPress、export、gate、deploy を続けて行う)")
+    v.add_argument("root", help="手元に取った公開フォルダのコピー")
+    v.add_argument("--sql", required=True, help="DBダンプ(.sql / .sql.gz)")
+    v.add_argument("--name", required=True, help="暫定の名前。https://<名前>.<サブドメイン>.workers.dev になる")
+    v.add_argument("--subdomain", help="Cloudflareの workers.dev の前に付く名前。省くと、途中で聞く")
+    v.add_argument("--account-id", help="CloudflareのアカウントID。公開先を固定する")
+    v.add_argument("--port", type=int, default=8080, help="手元のWordPressの番号")
+    v.add_argument("--prefix", help="DBの表の接頭辞(wp-config.php がないとき) 例 wp_")
+    v.add_argument("--offline", action="store_true", help="プラグインの配布状況を公式に問い合わせない")
+    v.add_argument("--apply", action="store_true", help="検査が通ったら公開する(名前の入力で確かめる)")
+    v.add_argument("--out", required=True)
+    v.set_defaults(fn=cmd_preview)
     e = sub.add_parser("export", help="再構築したWordPressを静的ファイルへ書き出す")
     e.add_argument("--origin", required=True, help="手元のWordPress 例 http://127.0.0.1:8080")
     e.add_argument("--host", help="WordPressに設定した管理側ホスト名 例 cms.example.com")

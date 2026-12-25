@@ -11,8 +11,10 @@ import ssl
 import sys
 import tempfile
 import threading
+import unicodedata
 import unittest
 import urllib.error
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -621,8 +623,21 @@ class Deploy(Base):
             run("deploy", self.site(), *self.ARGS, "--work", self.t / "w2", "--account-id", "x")
 
     def test_apply_needs_typed_name(self):
-        with mock.patch("subprocess.run", side_effect=AssertionError("実行した")), mock.patch("builtins.input", return_value="no"):
+        with mock.patch.object(c, "need_login"), mock.patch("subprocess.run", side_effect=AssertionError("実行した")), mock.patch("builtins.input", return_value="no"):
             self.assertEqual(run("deploy", self.site(), *self.ARGS, "--work", self.t / "w", "--apply")[0], 1)
+
+    def test_login_is_checked_before_asking(self):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout='{"authenticated": false}')) as m, mock.patch("builtins.input", side_effect=AssertionError("聞いた")):
+            with self.assertRaises(SystemExit) as e:
+                run("deploy", self.site(), *self.ARGS, "--work", self.t / "w", "--apply")
+        self.assertIn("auth login", str(e.exception))
+        self.assertEqual(m.call_count, 1)
+
+    def test_live_page_is_compared(self):
+        f = self.site() / "index.html"
+        for body, want in ((f.read_bytes(), True), (b"other", False)):
+            with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(body)):
+                self.assertEqual(c.confirm_live("x.acct.workers.dev", f, tries=2, wait=0), want)
 
     def test_aws_apply_order(self):
         calls = []
@@ -634,6 +649,95 @@ class Deploy(Base):
     def test_public_url_must_be_explicit(self):
         with self.assertRaises(SystemExit):
             run("deploy", self.site(), "--name", "my-site", "--work", self.t / "w")
+
+
+class Carry(Base):
+    T = {"options": ("option_id", "option_name", "option_value"), "users": ("ID", "user_login", "user_email", "display_name"),
+         "posts": ("ID", "post_author", "post_date", "post_date_gmt", "post_modified", "post_content", "post_title", "post_excerpt", "post_status",
+                   "comment_status", "post_password", "post_name", "post_parent", "guid", "menu_order", "post_type"),
+         "postmeta": ("meta_id", "post_id", "meta_key", "meta_value")}
+
+    def dump(self, posts, meta=()):
+        rows = {"options": [(1, "home", "https://old.example.jp"), (2, "blogname", "店"), (3, "active_plugins", 'a:1:{i:0;s:9:"foo/a.php";}'), (4, "secret_key", "SECRETVALUE")],
+                "users": [(1, "bosslogin", "boss@old.example.jp", "店長")],
+                "posts": [(i, 1, "2026-01-01 00:00:00", "2026-01-01 00:00:00", "2026-01-01 00:00:00", body, title, "", st, "open", "", "p%d" % i, 0, "g%d" % i, 0, kind)
+                          for i, (kind, st, title, body) in enumerate(posts, 1)],
+                "postmeta": [(i, *m) for i, m in enumerate(meta, 1)]}
+        q = lambda v: str(v) if isinstance(v, int) else "'%s'" % v.replace("\\", "\\\\").replace("'", "\\'")
+        out = []
+        for t, cols in self.T.items():
+            out.append("CREATE TABLE `wp_%s` (\n%s\n);" % (t, ",\n".join("  `%s` text" % c for c in cols)))
+            out += ["INSERT INTO `wp_%s` VALUES (%s);" % (t, ",".join(map(q, r))) for r in rows[t]]
+        f = self.t / "db.sql"
+        f.write_text("\n".join(out) + "\n", "utf-8")
+        return f
+
+    def carry(self, files, posts, meta=()):
+        d = self.t / "old"
+        for k, v in {"wp-config.php": "<?php $table_prefix = 'wp_';", **files}.items():
+            f = d / k
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(v if isinstance(v, bytes) else v.encode())
+        code, text = run("carry", d, "--sql", self.dump(posts, meta), "--offline", "--out", self.t / "o")
+        self.assertEqual(code, 0, text)
+        return (self.t / "o/wordpress.xml").read_text("utf-8"), (self.t / "o/carry.md").read_text("utf-8")
+
+    def test_only_safe_media_is_taken(self):
+        up, jpg = "wp-content/uploads/2026/", b"\xff\xd8\xff" + b"\0" * 50
+        xml, _ = self.carry({up + "ok.jpg": jpg, up + "bad.jpg": jpg + b"<?php eval($_POST[1]); ?>", up + "a.php": "<?php echo 1;", up + "a.php.jpg": jpg,
+                             up + "fake.png": "x", up + "a.svg": "<svg/>", up + ".htaccess": "x", up + "js.pdf": b"%PDF-1.7 /JavaScript", up + "ok.pdf": b"%PDF-1.7"},
+                            [("attachment", "inherit", "a", ""), ("attachment", "inherit", "b", "")],
+                            [(1, "_wp_attached_file", "2026/ok.jpg"), (2, "_wp_attached_file", "2026/bad.jpg")])
+        self.assertEqual(sorted(p.name for p in (self.t / "o/uploads").rglob("*") if p.is_file()), ["ok.jpg", "ok.pdf"])
+        self.assertIn("uploads/2026/ok.jpg</wp:attachment_url>", xml)
+        self.assertNotIn("bad.jpg", xml)
+
+    def test_decomposed_names_match_the_db(self):
+        nfd = unicodedata.normalize("NFD", "2026/ガ.jpg")
+        self.carry({"wp-content/uploads/" + nfd: b"\xff\xd8\xff" + b"\0" * 50}, [("attachment", "inherit", "a", "")], [(1, "_wp_attached_file", "2026/ガ.jpg")])
+        self.assertIn("画像などの登録 1", (self.t / "o/carry.md").read_text("utf-8"))
+
+    def test_posts_are_cleaned_and_no_secrets(self):
+        xml, md = self.carry({}, [
+            ("post", "publish", "記事", '<p>本文</p><script src="https://evil.example/x.js"></script><img src="a.jpg" onerror="x()">'),
+            ("post", "publish", "オンラインカジノ", '<a href="https://spam.example/">x</a>'),
+            ("page", "publish", "申込", '[contact-form-7 id="1"]'), ("revision", "inherit", "旧版", "旧版の本文"), ("post", "trash", "捨", "捨てた本文"), ("product", "publish", "商品", "x")])
+        ET.fromstring(xml)
+        self.assertIn('<p>本文</p><img src="a.jpg" >', xml)
+        for x in ("evil.example", "onerror", "旧版の本文", "捨てた本文", "bosslogin", "boss@", "SECRETVALUE"):
+            self.assertNotIn(x, xml)
+        self.assertEqual(xml.count("<wp:status>draft</wp:status>"), 1)
+        self.assertIn("## プラグインの部品が入っているページ(1件)", md)
+        self.assertIn("product", md)
+
+    def test_cleaner(self):
+        keep = ['<!-- wp:image {"id":5} --><figure><img src="a.jpg"/></figure><!-- /wp:image --><!--more-->', '<p>a < b、5" と it\'s</p>',
+                '<iframe src="https://www.youtube.com/embed/x" allowfullscreen></iframe>', '<a href="https://a.example/?x=1&amp;y=2">l</a>']
+        for x in keep:
+            self.assertEqual(c.clean_html(x, lambda *a: None), (x, False))
+        for x in ("<img src=x onerror=PWN() ", '<noscript><p title="</noscript><img src=x onerror=PWN()>">', "<scr<script>ipt>PWN()</script>", '<a href="java&#9;script:PWN()">x</a>',
+                  "<svg/onload=PWN()>", "<!--><img src=x onerror=PWN()>-->", '<iframe srcdoc="<script>PWN()</script>"></iframe>', '<iframe src="https://www.youtube.com@e.example/"></iframe>'):
+            p = c.StillActive()
+            p.feed(c.clean_html(x, lambda *a: None)[0])
+            self.assertFalse(p.bad, x)
+
+    def test_broken_dump_writes_nothing(self):
+        f = self.dump([("post", "publish", "a", "b")])
+        f.write_text(f.read_text("utf-8").rstrip()[:-9], "utf-8")
+        (self.t / "old").mkdir()
+        with self.assertRaises(SystemExit):
+            run("carry", self.t / "old", "--sql", f, "--prefix", "wp_", "--offline", "--out", self.t / "o")
+        self.assertFalse((self.t / "o").exists())
+
+    def test_preview_stops_before_doing_anything(self):
+        for bad in (("--name", "Bad_Name", "--subdomain", "a"), ("--name", "shop", "--subdomain", "a.b")):
+            with self.assertRaises(SystemExit):
+                run("preview", self.t, "--sql", "x", "--out", self.t.parent / "never", *bad)
+        with mock.patch("shutil.which", return_value="/usr/bin/docker"), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="cleanmig-shop_db\n")) as m:
+            with self.assertRaises(SystemExit) as e:
+                run("preview", self.t / "x", "--sql", "x", "--name", "shop", "--subdomain", "acct.workers.dev", "--out", self.t / "o")
+        self.assertIn("手元に残っています", str(e.exception))
+        self.assertEqual(m.call_count, 1)
 
 
 if __name__ == "__main__":
