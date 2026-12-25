@@ -4,7 +4,7 @@
 #   開く:       http://localhost:8080/
 #   WP-CLI:     docker compose --env-file cms/local.env -f cms/local.yaml run --rm cli wp plugin list
 #   止める:     docker compose --env-file cms/local.env -f cms/local.yaml stop
-# 外からは開けない(127.0.0.1だけで待ち受ける)。複数人で書くときは compose.yaml とAccess、Tunnelを使う。
+# 外からは開けない(127.0.0.1だけで待ち受ける)。自分のスマホなどから書くときは、Tailscaleと away.php を使う(docs/away.ja.md)。複数人で書くときは compose.yaml とAccess、Tunnelを使う。
 name: clean-migrate-local
 x-wp-env: &wp-env
   WORDPRESS_DB_HOST: db
@@ -12,6 +12,7 @@ x-wp-env: &wp-env
   WORDPRESS_DB_USER: wordpress
   WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
   WORDPRESS_TABLE_PREFIX: ${TABLE_PREFIX:-wp_}
+  AWAY_HOST: ${AWAY_HOST:-}
   WORDPRESS_CONFIG_EXTRA: |
     define('WP_HOME', 'http://localhost:${PORT:-8080}');
     define('WP_SITEURL', 'http://localhost:${PORT:-8080}');

@@ -100,7 +100,7 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 
 ```bash
 python3 tool/cleanmig.py preview ./backup/public_html --sql ./backup/db.sql.gz \
-  --name my-site --subdomain <workers.dev の前に付く名前> --out ./work/preview
+  --name my-site --out ./work/preview
 ```
 
 | 持っていく | 新しく入れ直す | 置いていく |
@@ -111,6 +111,12 @@ python3 tool/cleanmig.py preview ./backup/public_html --sql ./backup/db.sql.gz \
 - 手元のDockerにWordPressを作り、静的ファイルにして、公開前の検査までします。**`--apply` を付けるまで、外には出しません**
 - `workers.dev` の住所は、知っていれば誰でも開けます。検索には載せない設定を付けます
 - 必要なもの: Python 3.10以上、Docker、Node.js(公開するとき)。Cloudflareには、先に `npx cf@1.4.0 auth login` で入っておきます
+
+![自分のPCで書く場合の構成。訪問者と攻撃者に見えるのは、Cloudflareの静的サイトだけ。WordPressは自分のPCのDockerの中にあり、管理はそのPCのブラウザから行う。外出先やスマホからは、Tailscaleを通して開く](docs/images/architecture-local.ja.png)
+
+**管理は、WordPressを入れたPCのブラウザから行います**(`http://localhost:8080/wp-admin/`)。Access、Tunnel、管理用のドメインは要りません。外出先やスマホから書くときは、[Tailscale](docs/away.ja.md)で自分の端末だけに開きます。記事を直したら、`export` と `deploy` をもう一度行うと反映されます。PCが壊れると元の記事も失うので、DBと画像の控えを別の場所にも置いてください。
+
+**本番にするとき**は、DNSの設定が要ります。仮公開(`workers.dev`)では触りません。DNSをCloudflareに移すのと、Webの行を切り替えるのを2回に分けます。手順は[1人向けの手順書の6章](docs/getting-started.ja.md)、できあがりのDNSの形とConoHaなどの違いは[DNSと証明書をどうするか](docs/dns-and-certificates.ja.md)にあります。
 
 **向かないサイト**: ネットショップ、会員サイト、予約サイト。注文や会員のデータは移しません。独自のテーマは入らないので、標準のテーマで表示されます。
 

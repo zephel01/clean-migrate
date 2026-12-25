@@ -11,6 +11,7 @@
 - `summary`: 「拾えたか・汚染・侵入の跡」を1枚にまとめる
 - `carry`: 新しいWordPressへ持っていける記事と画像だけを、自動で取り出す
 - `preview`: `carry`、手元のDockerのWordPress、静的化、検査、`workers.dev` への暫定公開を続けて行う
+- `cms/away.php`: 自分のPCのWordPressを、Tailscaleを通して自分の別の端末から開くための部品
 - `check`: `scan` から、見てもらうためのファイル作りまでを続けて行う
 - `share`: 名前、連絡先、パスワードなどを伏せた結果を作る。送信はしない
 - 検出したファイルの指紋(SHA-256)を `report.json` に入れる
@@ -19,6 +20,7 @@
 - Accessで守るホスト名が二重のサブドメインのときは、`terraform plan` で止める
 - `cms/local.yaml`: 自分のPCだけで使うWordPress
 - `docs/getting-started.ja.md`: 1人向けの手順書
+- `docs/dns-and-certificates.ja.md`: 自分のPCで書く場合のDNSの完成形、WAF、会社ごとの証明書の注意
 - `docs/service-inventory.ja.md`: お名前.comとConoHaの契約の棚卸し表と、ドメインを移管する順番
 - 仮公開(`--workers-dev`)は検索に載せない
 - `share.txt`: Issueに貼るための、場所や名前を含まない要約

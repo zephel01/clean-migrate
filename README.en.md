@@ -105,8 +105,14 @@ Instead of asking you to judge what is suspicious, this carries over only what i
 
 ```bash
 python3 tool/cleanmig.py preview ./backup/public_html --sql ./backup/db.sql.gz \
-  --name my-site --subdomain <your workers.dev subdomain> --out ./work/preview
+  --name my-site --out ./work/preview
 ```
+
+![Writing on your own PC. Visitors and attackers can reach only the static site on Cloudflare. WordPress runs in Docker on your PC and is managed from the browser on that PC, or from your own devices over Tailscale](docs/images/architecture-local.en.png)
+
+You manage the site from the browser on the PC that runs WordPress (`http://localhost:8080/wp-admin/`), so Access, a Tunnel and an admin domain are not needed. To write from your phone, open the port to your own devices only with Tailscale (`tailscale serve`, never `funnel`; steps in [docs/away.ja.md](docs/away.ja.md), Japanese). After editing, run `export` and `deploy` again, and keep a copy of the database and images off that PC.
+
+To go live on your own domain you also need DNS: first move DNS to Cloudflare with every record unchanged, then switch only the web records. Mail records stay as they are. `preview` itself never touches DNS.
 
 It builds a new WordPress in local Docker, exports static files and runs the pre-publish checks. **Nothing leaves your machine until you add `--apply`.** A `workers.dev` address can be opened by anyone who knows it. Not suited to shops, membership or booking sites; custom themes are replaced by a default theme. This is not an intrusion check: keep the original copy and logs, and run `check` on them later.
 

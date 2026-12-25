@@ -2796,6 +2796,28 @@ def cmd_gate(a):
     return finish(gate(root, a.target, a.allow_host, a.forbid, a.own_host), safe_out(a.out, root))
 
 
+def need_login():
+    """Cloudflareに入っていなければ、時間のかかる作業の前に止める。"""
+    r = subprocess.run(["npx", "--yes", CF_CLI, "auth", "whoami"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, "DO_NOT_TRACK": "1"})
+    if re.search(r'"authenticated"\s*:\s*false', r.stdout):
+        raise SystemExit("Cloudflareにログインしていません。先に次を実行し、使うアカウントかを確かめてください:\n  npx %s auth login\n  npx %s auth whoami" % (CF_CLI, CF_CLI))
+
+
+def confirm_live(host, index, tries=12, wait=5):
+    """公開した住所を開き、いま出したものと同じかを見る。住所の打ち間違いに気づくため。"""
+    want = index.read_bytes()
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request("https://%s/" % host, headers={"User-Agent": UA, "Cache-Control": "no-cache"}), timeout=15) as r:
+                if r.read(len(want) + 1) == want:
+                    return True
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        if i + 1 < tries:
+            time.sleep(wait)
+    return False
+
+
 def cmd_deploy(a):
     root = Path(a.dist).resolve()
     if not root.is_dir():
@@ -2819,6 +2841,8 @@ def cmd_deploy(a):
     if rep.counts()["HIGH"]:
         print("HIGH が残っているため、公開しません。")
         return 1
+    if a.target == "cloudflare" and a.apply:
+        need_login()
     release = work / ("release-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
     site = release / "site"
     shutil.copytree(root, site)
@@ -2865,6 +2889,12 @@ def cmd_deploy(a):
             run(inv(o["DistributionId"]))
             print("DNSの向き先: %s" % o["DistributionDomain"])
     print(("公開しました: " if a.apply else "予行が終わりました: ") + where)
+    for h in [h for h in a.own_host if a.apply and a.workers_dev and h.endswith(".workers.dev")]:
+        print("開けるかを確かめています(1分ほど): https://%s/" % h)
+        if confirm_live(h, site / "index.html"):
+            print("いま公開したものと同じ内容が見えています")
+        else:
+            print("確かめられませんでした。上のCloudflareの表示にあるURLと、https://%s/ が同じかを見てください。違うなら、サブドメインの指定が間違っています" % h)
     print("この版の控え: %s" % release)
     return 0
 
@@ -2876,6 +2906,9 @@ HIDE_PARTS = """<?php
 add_filter('the_content', function ($c) {
     return preg_replace_callback('/\\[([a-z][\\w-]+)(?:\\s+[\\w-]+=[^\\]]*)\\](?:\\s*\\[\\/\\1\\])?/i', function ($m) { return shortcode_exists($m[1]) ? $m[0] : ''; }, $c);
 }, 9);
+// 静的サイトでは動かない検索欄を出さない
+add_filter('get_search_form', '__return_empty_string');
+add_filter('render_block_core/search', '__return_empty_string');
 """
 IMPORT_HOOK = 'WP_CLI::add_wp_hook("http_request_host_is_external", "__return_true");'  # 手元のコンテナから画像を受け取るため
 
@@ -2884,6 +2917,10 @@ def cmd_preview(a):
     """手元のコピーから、暫定の公開まで。carry → DockerのWordPress → export → gate → deploy を続けて行う。"""
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}[a-z0-9]", a.name):
         raise SystemExit("--name は英小文字・数字・ハイフンで指定してください")
+    if not a.subdomain:
+        print("Cloudflareの画面の「Workers & Pages」に出ている「Your subdomain」を入れてください。")
+        a.subdomain = input("〇〇.workers.dev の 〇〇: ")
+    a.subdomain = a.subdomain.strip().lower().removeprefix("https://").strip("/").removesuffix(".workers.dev")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", a.subdomain):
         raise SystemExit("--subdomain は workers.dev の前に付く名前だけを指定してください 例 my-account")
     compose = Path(__file__).resolve().parent.parent / "cms/local.yaml"
@@ -2899,6 +2936,8 @@ def cmd_preview(a):
     if have.stdout.strip():
         raise SystemExit("同じ名前のWordPressが手元に残っています。作り直すなら、先に消してください(中の記事も消えます):\n  docker compose -p %s down -v" % project)
 
+    if a.apply:
+        need_login()
     print("== 1/5 持っていくものを選ぶ")
     main(["carry", a.root, "--sql", a.sql, "--media-url", "http://wordpress/carry-in", "--out", str(out / "carry")]
          + (["--prefix", a.prefix] if a.prefix else []) + (["--offline"] if a.offline else []))
@@ -2954,6 +2993,8 @@ def cmd_preview(a):
     (out / "import.log").write_text(r.stdout + r.stderr, "utf-8")
     # 元と同じ場所に、同じ名前で置く。本文の画像のURLを書き換えなくて済む
     do(["exec", "-T", "wordpress", "sh", "-c", "[ ! -d carry-in ] || cp -a carry-in/. wp-content/uploads/; rm -rf carry-in carry-in.xml; mkdir -p wp-content/mu-plugins; cat > wp-content/mu-plugins/hide-parts.php"], input=HIDE_PARTS)
+    do(["cp", str(compose.parent / "away.php"), "wordpress:/var/www/html/wp-content/mu-plugins/away.php"])
+    do(["exec", "-T", "wordpress", "sh", "-c", "chown -R root:root wp-content/mu-plugins; chmod 755 wp-content/mu-plugins; chmod 644 wp-content/mu-plugins/*"])
     failed = re.findall(r"Failed to import[^\n]*", r.stdout + r.stderr)
     if r.returncode or failed:
         notes.append("取り込めなかったものがある(%d件)。import.log を見る" % max(1, len(failed)))
@@ -2996,7 +3037,7 @@ def cmd_preview(a):
     elif a.apply:
         code = main(go + ["--apply"])
         if code == 0:
-            print("暫定のURL: https://%s/ (知っていれば誰でも開ける。検索には載せない設定)" % host)
+            print("暫定のURL: https://%s/ (知っていれば誰でも開ける。検索エンジンには載せない設定)" % host)
     else:
         print("外には、まだ何も出していません。手元の表示を見て、よければ次を実行してください:\n  python3 %s %s --apply" % (shlex.quote(sys.argv[0]), shlex.join(go)))
     print("\n手元のWordPress: %s/ (ログインの情報は %s)" % (local, login))
@@ -3059,7 +3100,7 @@ def main(argv=None):
     v.add_argument("root", help="手元に取った公開フォルダのコピー")
     v.add_argument("--sql", required=True, help="DBダンプ(.sql / .sql.gz)")
     v.add_argument("--name", required=True, help="暫定の名前。https://<名前>.<サブドメイン>.workers.dev になる")
-    v.add_argument("--subdomain", required=True, help="Cloudflareの workers.dev の前に付く名前")
+    v.add_argument("--subdomain", help="Cloudflareの workers.dev の前に付く名前。省くと、途中で聞く")
     v.add_argument("--account-id", help="CloudflareのアカウントID。公開先を固定する")
     v.add_argument("--port", type=int, default=8080, help="手元のWordPressの番号")
     v.add_argument("--prefix", help="DBの表の接頭辞(wp-config.php がないとき) 例 wp_")

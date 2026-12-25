@@ -623,8 +623,21 @@ class Deploy(Base):
             run("deploy", self.site(), *self.ARGS, "--work", self.t / "w2", "--account-id", "x")
 
     def test_apply_needs_typed_name(self):
-        with mock.patch("subprocess.run", side_effect=AssertionError("実行した")), mock.patch("builtins.input", return_value="no"):
+        with mock.patch.object(c, "need_login"), mock.patch("subprocess.run", side_effect=AssertionError("実行した")), mock.patch("builtins.input", return_value="no"):
             self.assertEqual(run("deploy", self.site(), *self.ARGS, "--work", self.t / "w", "--apply")[0], 1)
+
+    def test_login_is_checked_before_asking(self):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout='{"authenticated": false}')) as m, mock.patch("builtins.input", side_effect=AssertionError("聞いた")):
+            with self.assertRaises(SystemExit) as e:
+                run("deploy", self.site(), *self.ARGS, "--work", self.t / "w", "--apply")
+        self.assertIn("auth login", str(e.exception))
+        self.assertEqual(m.call_count, 1)
+
+    def test_live_page_is_compared(self):
+        f = self.site() / "index.html"
+        for body, want in ((f.read_bytes(), True), (b"other", False)):
+            with mock.patch("urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(body)):
+                self.assertEqual(c.confirm_live("x.acct.workers.dev", f, tries=2, wait=0), want)
 
     def test_aws_apply_order(self):
         calls = []
@@ -717,12 +730,12 @@ class Carry(Base):
         self.assertFalse((self.t / "o").exists())
 
     def test_preview_stops_before_doing_anything(self):
-        for bad in (("--name", "Bad_Name", "--subdomain", "a"), ("--name", "shop", "--subdomain", "a.workers.dev")):
+        for bad in (("--name", "Bad_Name", "--subdomain", "a"), ("--name", "shop", "--subdomain", "a.b")):
             with self.assertRaises(SystemExit):
                 run("preview", self.t, "--sql", "x", "--out", self.t.parent / "never", *bad)
         with mock.patch("shutil.which", return_value="/usr/bin/docker"), mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="cleanmig-shop_db\n")) as m:
             with self.assertRaises(SystemExit) as e:
-                run("preview", self.t / "x", "--sql", "x", "--name", "shop", "--subdomain", "acct", "--out", self.t / "o")
+                run("preview", self.t / "x", "--sql", "x", "--name", "shop", "--subdomain", "acct.workers.dev", "--out", self.t / "o")
         self.assertIn("手元に残っています", str(e.exception))
         self.assertEqual(m.call_count, 1)
 
