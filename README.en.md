@@ -47,6 +47,8 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 
 If you suspect the backup is infected, do not examine it on your everyday machine. Use an [isolated environment](docs/migration-guide.ja.md) (guide in Japanese).
 
+To have someone else review the results, run `check` (or `share` on existing reports). It writes `share/send.json` with the site name, email addresses, IP addresses, admin names and secrets masked, and sends nothing. Read `share/send-preview.md` before you hand it over, and never share passwords or the backup itself.
+
 **Please report false positives and failures in an [issue](https://github.com/zephel01/clean-migrate/issues).** Pasting `share.txt` is enough: it has only counts and categories, with no file names, URLs or IP addresses. Do not paste `report.md`, which does contain them.
 
 ## Next step: republish without carrying over the contamination
@@ -83,6 +85,7 @@ After editing a post, export and deploy again to update the public site.
 | `summary` | The `scan` and `logs` results | Summary in `--out` | Nothing |
 | `dns` | Publicly visible DNS of the given domain (and, with `--zone-file`, a file exported from Cloudflare) | In `--out`: the report and a copy of the current DNS | cloudflare-dns.com, sending only the names to look up. With `--ct`, also crt.sh, sending the domain name |
 | `cert` | Certificates of the given hosts and the response headers of their top page | Report in `--out` | Only the given hosts |
+| `check` / `share` | Same as `scan` and `logs`; `share` reads only `report.json` | Only inside `--out` | Same as `scan`; `share` never connects |
 | `export` | Pages of the given WordPress | An empty `--out` folder | Only the single `--origin` |
 | `gate` | The folder to publish | Report in `--out` | Nothing |
 | `deploy` | The folder to publish | A copy of the release in `--work` | Dry run: npm, to get the cf CLI. `--apply`: Cloudflare or AWS |
@@ -142,6 +145,7 @@ The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japa
 | Access log analysis | Tested on logs produced by a real WordPress 7.2 on Apache, and on one million synthetic lines. **Not tested on real logs from a shared hosting provider** |
 | DNS check before switching (`dns`) | Tested by reading real domains and on made-up settings. **Not yet used for a real switch** |
 | Certificate check (`cert`) | Tested on real sites and on public test sites with expired and otherwise bad certificates |
+| Masking names and contacts (`share`) | Tested on made-up data. **Not yet tried on real sites** |
 | WordPress on your own PC (`cms/local.yaml`) | Tested in Docker on Linux, from importing an old database to static export and the pre-publish check. Not tested on Mac or Windows |
 | Inspection in the isolated container | Tested on a real machine (Ubuntu) |
 | Publishing to Cloudflare, Access, WordPress behind Tunnel | Tested in a live environment |
