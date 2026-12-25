@@ -137,6 +137,16 @@ class Scan(Base):
     def test_extra_file_in_official_theme(self):
         self.assertIn(("テーマに余分なファイル", "wp-content/themes/pub/extra.php"), self.theme_site("pub"))
 
+    def test_missing_core_files_are_grouped(self):
+        d = self.site(**{"wp-includes/version.php": "<?php $wp_version = '7.2'; $wp_local_package = 'ja';"})
+        for n, want in ((20, 20), (21, 1)):
+            core = {"wp-admin/f%d.php" % i: "0" * 32 for i in range(n)}
+            with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=0: io.BytesIO(json.dumps({"checksums": core}).encode())):
+                run("scan", d, "--out", self.t / "r")
+            r = json.loads((self.t / "r/report.json").read_text("utf-8"))
+            self.assertEqual(sum(f["category"] == "本体の欠落" for f in r["findings"]), want)
+            self.assertEqual(any("取り直して" in g for g in r["not_checked"]), want == 1)
+
     def test_custom_theme_is_always_flagged(self):
         self.assertIn(("照合できないコード", "wp-content/themes/my-own"), self.theme_site("my-own"))
 
