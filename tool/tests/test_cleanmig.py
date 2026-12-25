@@ -3,6 +3,7 @@
 改ざんの検出漏れを測る試験は、ここには含まない(README「分かっている限界」)。
 """
 import contextlib
+import gzip
 import http.server
 import io
 import json
@@ -200,6 +201,134 @@ class Ransom(Base):
         rep = c.Report("t", "t")
         rep.checked.add("プラグイン")
         self.assertEqual((rep.areas()["プラグイン"], rep.areas()["本体"]), ("検出なし", "検査していない"))
+
+
+class Logs(Base):
+    """擬似ログ。IPは文書用の範囲(RFC 5737)、パスはすべて架空。"""
+    REP = {"findings": [
+        {"severity": "HIGH", "category": "uploads内のPHP", "where": "wp-content/uploads/2026/x.php:3", "message": "", "evidence": ""},
+        {"severity": "HIGH", "category": "テーマの改変", "where": "wp-content/themes/t/a.js", "message": "", "evidence": ""},
+        {"severity": "HIGH", "category": "本体の改変", "where": "index.php", "message": "", "evidence": ""},
+        {"severity": "HIGH", "category": "本体に余分なファイル", "where": "wp-includes/never.php", "message": "", "evidence": ""},
+        {"severity": "MEDIUM", "category": "照合できないコード", "where": "wp-content/themes/t", "message": "", "evidence": ""}]}
+
+    @staticmethod
+    def line(ip, minute, req, status, size=100, day=1, pre="%s - -"):
+        return '%s [%02d/Dec/2026:%02d:%02d:00 +0900] "%s HTTP/1.1" %d %s "-" "UA"\n' % (pre % ip, day, minute // 60, minute % 60, req, status, size)
+
+    def logs(self, text, *opts, name="access.log", scan=None):
+        d = self.t / "logs"
+        d.mkdir(exist_ok=True)
+        (d / name).write_bytes(text if isinstance(text, bytes) else text.encode())
+        if scan:
+            (self.t / "scan.json").write_text(json.dumps(scan), "utf-8")
+            opts += ("--scan", self.t / "scan.json")
+        code, _ = run("logs", d, "--out", self.t / "r", *opts)
+        self.r = json.loads((self.t / "r/report.json").read_text("utf-8"))
+        self.code = code
+        return {(f["severity"], f["category"], f["where"]) for f in self.r["findings"]}
+
+    def test_formats(self):
+        L = self.line
+        for pre, want in (("%s - -", "192.0.2.1"), ("www.example.com %s - -", "192.0.2.1"), ("www.example.com:443 %s - -", "192.0.2.1"), ("%s - john doe", "192.0.2.1")):
+            self.assertEqual(c.parse_log_line(L("192.0.2.1", 0, "GET /a", 200, pre=pre))[0], want)
+        self.assertEqual(c.parse_log_line(L("2001:db8::1", 0, "GET /a", 200))[0], "2001:db8::1")
+        self.assertEqual(c.parse_log_line(L("host.example.net", 0, "GET /a", 200))[0], "host.example.net")
+        self.assertEqual(c.parse_log_line(L("192.0.2.1", 0, "GET //a/../%77p-login.php?x=1", 200))[3:5], ("/wp-login.php", "x=1"))
+        self.assertEqual(c.parse_log_line('192.0.2.1 - - [01/Dec/2026:00:00:00 +0900] "\\x16\\x03" 400 0')[2], "")
+        self.assertEqual(c.parse_log_line('192.0.2.1 - - [01/Dec/2026:00:00:00 +0900] "GET /a" 200 5')[3], "/a")
+        for bad in ("", "x", "a [99/Foo/2026:00:00:00 +0900] \"GET / HTTP/1.1\" 200 1", "[error] PHP Warning"):
+            self.assertIsNone(c.parse_log_line(bad))
+
+    def test_ordinary_site_is_quiet(self):
+        L, t = self.line, ""
+        for i in range(50):
+            t += L("198.51.100.%d" % i, i, "GET /?p=%d" % i, 200) + L("198.51.100.%d" % i, i, "GET /wp-content/uploads/a.jpg", 200)
+            t += L("203.0.113.%d" % i, i, "POST /wp-login.php", 200) + L("203.0.113.%d" % i, i, "GET /wp-content/uploads/shell.php", 404)
+            t += L("203.0.113.%d" % i, i, "GET /.env", 404) + L("203.0.113.9", i, "POST /xmlrpc.php", 200)
+        t += L("192.0.2.1", 60, "POST /wp-login.php", 200) * 3 + L("192.0.2.1", 61, "POST /wp-login.php", 302) + L("192.0.2.1", 61, "GET /wp-admin/", 200)
+        t += L("192.0.2.1", 62, "POST /wp-admin/admin-ajax.php", 200) + L("192.0.2.1", 62, "POST /wp-admin/post.php", 302)
+        t += L("198.51.100.1", 63, "GET /sitemap.xml.gz", 200) + L("198.51.100.1", 63, "GET /wp-content/uploads/catalog.zip", 200)
+        t += L("198.51.100.1", 63, "GET /wp-content/uploads/index.php", 200, 0) + L("203.0.113.5", 64, "GET /wp-admin/user-new.php", 302)
+        self.assertEqual({x for x in self.logs(t) if x[0] != "INFO"}, set())
+        self.assertIn(("INFO", "管理画面の利用", "192.0.2.1"), self.logs(t))
+
+    def test_scan_findings_that_were_opened(self):
+        L = self.line
+        t = (L("203.0.113.1", 1, "POST /blog/wp-content/uploads/2026/x.php?cmd=SECRETVALUE", 200) + L("198.51.100.1", 2, "GET /blog/wp-content/themes/t/a.js?ver=1", 304)
+             + L("198.51.100.1", 2, "GET /blog/index.php", 200) + L("203.0.113.1", 3, "GET /blog/wp-admin/", 200) + L("203.0.113.1", 4, "GET /other/wp-includes/never.php", 404))
+        got = self.logs(t, scan=self.REP)
+        self.assertEqual({x for x in got if x[0] != "INFO"}, {
+            ("HIGH", "使われた形跡", "wp-content/uploads/2026/x.php"), ("HIGH", "使われた形跡", "wp-content/themes/t/a.js"),
+            ("MEDIUM", "使われた形跡", "index.php"), ("HIGH", "管理画面の利用", "203.0.113.1")})
+        self.assertIn("4個のうち、期間内に開かれた記録があるもの 3個", self.r["facts"]["検査との突き合わせ"])
+        self.assertNotIn("SECRETVALUE", "".join(p.read_text("utf-8") for p in (self.t / "r").iterdir()))
+
+    def test_php_that_should_not_be_opened(self):
+        L = self.line
+        t = (L("203.0.113.1", 1, "GET /wp-content/uploads/a.php", 200) + L("203.0.113.1", 1, "GET /wp-content/uploads/b.php/x.jpg", 500)
+             + L("203.0.113.1", 1, "GET /wp-admin/evil.php", 200) + L("203.0.113.1", 1, "POST /wp-includes/z.php", 200, 0) + L("203.0.113.1", 1, "GET /q.php", 200)
+             + L("203.0.113.1", 1, "GET /backup.zip", 200) + L("203.0.113.1", 1, "GET /.git/config", 200) + L("203.0.113.1", 1, "GET /db.sql", 403))
+        self.assertEqual(self.logs(t), {
+            ("HIGH", "uploads内のPHP", "/wp-content/uploads/a.php"), ("MEDIUM", "uploads内のPHP", "/wp-content/uploads/b.php"),
+            ("MEDIUM", "標準にないPHP", "/wp-admin/evil.php"), ("MEDIUM", "標準にないPHP", "/wp-includes/z.php"), ("MEDIUM", "標準にないPHP", "/q.php"),
+            ("MEDIUM", "取られた可能性", "/backup.zip"), ("MEDIUM", "取られた可能性", "/.git/config")})
+
+    BREAK = [("POST /wp-login.php", 200)] * 12 + [("POST /wp-login.php", 302), ("GET /wp-admin/index.php", 200), ("POST /wp-admin/update.php?action=upload-plugin", 200)]
+
+    def test_break_in_across_rotated_files(self):
+        t = [self.line("203.0.113.1", i, q, s) for i, (q, s) in enumerate(self.BREAK)]
+        d = self.t / "logs"
+        d.mkdir()
+        (d / "access.log.1.gz").write_bytes(gzip.compress("".join(t[:9]).encode()))  # 名前順では後ろになる
+        got = self.logs("".join(t[9:]))
+        self.assertTrue({("HIGH", "ログインの突破", "203.0.113.1"), ("HIGH", "管理画面での操作", "203.0.113.1")} <= got)
+
+    def test_order_matters(self):
+        t = [self.line("203.0.113.1", i, q, s) for i, (q, s) in enumerate([self.BREAK[12]] + self.BREAK[:12])]
+        self.assertNotIn("ログインの突破", {x[1] for x in self.logs("".join(t))})
+
+    def test_logged_out_request_is_not_an_operation(self):
+        self.assertEqual(self.logs(self.line("203.0.113.1", 1, "POST /wp-admin/user-new.php", 302)), set())
+
+    def test_known_ip_and_login_path(self):
+        t = "".join(self.line(ip, i, q, s) for ip in ("192.0.2.1", "203.0.113.1") for i, (q, s) in enumerate([("POST /my-login/", 302), ("GET /wp-admin/", 200)]))
+        got = self.logs(t, "--known-ip", "192.0.2.0/24", "--login-path", "my-login")
+        self.assertEqual(got, {("MEDIUM", "管理画面の利用", "203.0.113.1")})
+        self.assertFalse(any("--login-path" in g for g in self.r["not_checked"]))
+        self.logs(t)
+        self.assertTrue(any("--login-path" in g for g in self.r["not_checked"]))
+
+    def test_what_could_not_be_checked(self):
+        t = self.line("172.68.1.1", 1, "GET /", 200) + self.line("172.68.1.1", 1, "GET /", 200, day=5) + "junk\n" + "x" * 200000 + "\n"
+        self.logs(t)
+        gaps = " ".join(self.r["not_checked"])
+        for w in ("記録が1行もない日: 3日", "読めない行: 2 / 4", "Cloudflare", "より前のことは"):
+            self.assertIn(w, gaps)
+        self.assertEqual(self.code, 2)
+        self.logs(b"\x1f\x8b broken", name="access.log")
+        self.assertTrue(any("調べられていない" in g for g in self.r["not_checked"]))
+
+    def test_never_connects_and_share_has_no_details(self):
+        t = "".join(self.line("203.0.113.1", i, q, s) for i, (q, s) in enumerate(self.BREAK)) + self.line("203.0.113.1", 30, "GET /secret-client/backup.sql", 200)
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("通信した")):
+            self.logs(t)
+        share = (self.t / "r/share.txt").read_text("utf-8")
+        self.assertIn("HIGH ログインの突破: 1", share)
+        for w in ("203.0.113", "secret-client", str(self.t)):
+            self.assertNotIn(w, share)
+
+    def test_summary(self):
+        self.logs(self.line("203.0.113.1", 1, "GET /", 200))
+        case = self.t / "case"
+        (case / "report-logs").mkdir(parents=True)
+        (case / "report-logs/report.json").write_text((self.t / "r/report.json").read_text("utf-8"), "utf-8")
+        (case / "fetch-result.txt").write_text("match\n")
+        run("summary", "--case", case, "--out", self.t / "s")
+        md = (self.t / "s/summary.md").read_text("utf-8")
+        for w in ("ファイル | 拾えた(移転元と全件一致)", "DB | 拾えていない", "| 2. 汚染されていないか | ファイル | 調べられなかった |",
+                  "| 3. 不正アクセスの跡 | DB(管理者、自動処理、埋め込み) | 調べられなかった |", "アクセスログ | 見つからなかった(調べられなかった項目あり)"):
+            self.assertIn(w, md)
 
 
 class Export(Base):

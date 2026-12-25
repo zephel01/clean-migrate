@@ -2,6 +2,8 @@
 """cleanmig - 汚染を持ち込まない移転のための診断・書き出し・公開前検査・デプロイ。
 
   scan    WordPress / 静的サイトのファイル一式とDBダンプを診断する(読み取り専用)
+  logs    アクセスログを読み、侵入の跡と、scan で見つけたファイルが使われた形跡を探す
+  summary scan と logs の結果を1枚にまとめる
   export  手元の隔離環境で再構築したWordPressを静的ファイルへ書き出す
   gate    公開するフォルダを検査し、問題があれば止める
   deploy  gate を通ったものだけを Cloudflare / AWS へ公開する(既定は予行)
@@ -14,9 +16,12 @@ import gzip
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import math
 import os
+import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -25,6 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections import Counter, deque
 from html.parser import HTMLParser
 from pathlib import Path
@@ -392,6 +398,7 @@ class Report:
     def __init__(self, title, target):
         self.title, self.target = title, str(target)
         self.findings, self.gaps, self.facts, self.contacted = [], [], [], []
+        self.notes = []  # 結果の読み方(言い切れないこと)
         self.reinstall, self.reviews = [], {}  # プラグインの入れ直し一覧 / テーマの検査票
         self.checked, self.encrypted = set(), []  # 実際に検査した領域 / 暗号化されたように見えるファイル
 
@@ -452,6 +459,8 @@ class Report:
         out += ["", "## このツールが接続した先", "", "送ったのは下のURLだけです。サイトのファイルやDBの中身は送っていません。", ""]
         out += ["- " + esc(u) for u in self.contacted] or ["- なし(通信していません)"]
         out += ["", "## 検査できなかった項目", ""] + (["- " + esc(g) for g in self.gaps] or ["- なし"])
+        if self.notes:
+            out += ["", "## この結果から言い切れないこと", ""] + ["- " + n for n in self.notes]
         out += ["", "## 検出", ""]
         for s in SEV:
             rows = [f for f in d["findings"] if f["severity"] == s]
@@ -462,6 +471,17 @@ class Report:
         if not self.findings:
             out.append("なし")
         return "\n".join(out) + "\n"
+
+    def share_text(self):
+        """Issueに貼るための要約。場所・名前・URL・IP・手がかりは入れない。"""
+        kinds = Counter((f["severity"], f["category"]) for f in self.findings)
+        out = ["cleanmig %s / Python %s / %s" % (VERSION, platform.python_version(), platform.system()), self.title, "判定: " + self.verdict()]
+        wp = dict(self.facts).get("WordPress")
+        if wp:
+            out.append("WordPress: " + wp)
+        out += ["%s: %s" % x for x in self.areas().items()]
+        out += ["%s %s: %d" % (s, k, n) for (s, k), n in sorted(kinds.items(), key=lambda x: (SEV[x[0][0]], x[0][1]))]
+        return "\n".join(out + ["未検査の項目: %d" % len(self.gaps)]) + "\n"
 
 
 # ---------------------------------------------------------------- files
@@ -1061,6 +1081,7 @@ def finish(rep, out):
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(rep.as_dict(), ensure_ascii=False, indent=2) + "\n", "utf-8")
     (out / "report.md").write_text(rep.markdown(), "utf-8")
+    (out / "share.txt").write_text(rep.share_text(), "utf-8")
     if rep.reinstall:
         (out / "reinstall-plugins.md").write_text(reinstall_markdown(rep.reinstall), "utf-8")
     for t, res in rep.reviews.items():
@@ -1071,6 +1092,471 @@ def finish(rep, out):
         print("  %s: %s" % (k, v))
     print("レポート: %s" % (out / "report.md"))
     return rep.exit_code()
+
+
+# ---------------------------------------------------------------- access logs
+
+MONTHS = {m: i for i, m in enumerate("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(), 1)}
+LOG_LINE = re.compile(r'^(.{1,600}?)\s\[(\d\d)/([A-Z][a-z]{2})/(\d{4}):(\d\d):(\d\d):(\d\d) ([+-])(\d\d)(\d\d)\]\s+"((?:[^"\\]|\\.)*)" (\d{3}) (\d+|-)')
+LOG_MAX_LINE = 64 * 1024
+LOG_MAX_KEYS = 20000   # 覚えておくURL・接続元の上限。超えたら未検査として書く
+LOG_MAX_ROWS = 50      # 1種別あたり報告書に載せる行数
+BRUTE = 10             # 24時間以内にこの回数以上失敗したあとの成功を疑う
+CORE_ROOT_PHP = {"index.php", "wp-login.php", "wp-cron.php", "xmlrpc.php", "wp-comments-post.php", "wp-signup.php", "wp-activate.php",
+                 "wp-trackback.php", "wp-links-opml.php", "wp-mail.php", "wp-blog-header.php", "wp-load.php", "wp-settings.php",
+                 "wp-config.php", "wp-config-sample.php"}
+# 公式の管理画面(wp-admin直下、7.0で確認)。開けたことがログインの裏付けになるものと、ならないもの
+ADMIN_PAGES = {n + ".php" for n in (
+    "about admin authorize-application comment contribute credits custom-background custom-header customize edit-comments edit-tags edit "
+    "erase-personal-data export-personal-data export font-library freedoms import index link-add link-manager link media-new media-upload media "
+    "ms-admin ms-delete-site ms-edit ms-options ms-sites ms-themes ms-upgrade-network ms-users my-sites nav-menus network options-connectors "
+    "options-discussion options-general options-media options-permalink options-privacy options-reading options-writing options plugin-editor "
+    "plugin-install plugins post-new post press-this privacy-policy-guide privacy profile revision site-editor site-health-info site-health term "
+    "theme-editor theme-install themes tools update-core update upload user-edit user-new users widgets").split()}
+ADMIN_OTHER = {n + ".php" for n in (
+    "admin-ajax admin-post admin-footer admin-functions admin-header async-upload edit-form-advanced edit-form-blocks edit-form-comment "
+    "edit-link-form edit-tag-form install-helper install link-parse-opml load-scripts load-styles menu-header menu moderation options-head "
+    "setup-config upgrade-functions upgrade widgets-form-blocks widgets-form").split()}
+LEAK_NAME = re.compile(  # 普通の配布用zipやsitemap.xml.gzは拾わない
+    r"(\.(?:sql|sql\.(?:gz|zip|bz2)|bak|old|orig|swp|log|pem|key|p12|pfx|env|ini)$|^wp-config|~$"
+    r"|(?:backup|back-up|dump|public_html|wordpress|htdocs|wp-content|\bwww\b|\bdb\b).*\.(?:zip|tar|tgz|gz|7z|rar)$)", re.I)
+PROXY_NETS = [ipaddress.ip_network(n) for n in (  # Cloudflareの公開IP範囲。訪問者のIPではないと分かる
+    "173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 "
+    "188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 "
+    "2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32").split()]
+INNER_NETS = [ipaddress.ip_network(n) for n in "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 127.0.0.0/8 ::1/128 fc00::/7 fe80::/10".split()]
+# 検査で見つかっても、アクセス記録と結び付ける意味がない種別(フォルダ単位・存在しないファイル)
+NOT_A_FILE = {"照合できないコード", "配布停止のプラグイン", "古いプラグイン", "本体の欠落", "リンク", "外部スクリプト"}
+
+
+def to_ip(text):
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def in_nets(ip, nets):
+    return ip is not None and any(ip.version == n.version and ip in n for n in nets)
+
+
+def parse_log_line(line):
+    """1行を (接続元, 時刻, メソッド, パス, クエリ, 状態, 大きさ) にする。読めなければ None。"""
+    m = LOG_LINE.match(line)
+    if not m:
+        return None
+    pre, d, mon, y, hh, mm, ss, sign, zh, zm, req, status, size = m.groups()
+    try:
+        tz = dt.timezone((1 if sign == "+" else -1) * dt.timedelta(hours=int(zh), minutes=int(zm)))
+        when = dt.datetime(int(y), MONTHS[mon], int(d), int(hh), int(mm), min(int(ss), 59), tzinfo=tz)
+    except (KeyError, ValueError):
+        return None
+    head = pre.split()
+    # 先頭に自サイトのホスト名が付く形式もある。IPがあればそれを、なければ決まった位置の名前を使う
+    client = next((t for t in head[:3] if to_ip(t)), None) or (head[1] if len(head) > 3 and head[1] != "-" else head[0] if head else "-")
+    parts = req.split(" ")
+    if len(parts) < 2 or not re.fullmatch(r"[A-Z]{3,10}", parts[0]):
+        return client, when, "", "", "", int(status), 0  # 壊れた要求。行としては読めている
+    raw = parts[1]
+    if raw.startswith(("http://", "https://")):
+        raw = "/" + raw.split("/", 3)[3] if raw.count("/") >= 3 else "/"
+    path, _, query = raw.partition("?")
+    path = urllib.parse.unquote(path, errors="replace")
+    slash = path.endswith("/")
+    path = "/" + posixpath.normpath("/" + path).lstrip("/")
+    return client, when, parts[0], path + ("/" if slash and path != "/" else ""), query, int(status), 0 if size == "-" else int(size)
+
+
+def log_files(paths, rep):
+    out = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            out += [q for _, q in walk(p.resolve(), rep)]
+        elif p.is_file():
+            out.append(p)
+        else:
+            raise SystemExit("ログがありません: %s" % p)
+    return out
+
+
+def log_lines(p):
+    with open(p, "rb") as fh:
+        packed = fh.read(2) == b"\x1f\x8b"
+    with (gzip.open if packed else open)(p, "rb") as fh:
+        while True:
+            b = fh.readline(LOG_MAX_LINE)
+            if not b:
+                return
+            if len(b) == LOG_MAX_LINE and not b.endswith(b"\n"):  # 長すぎる行は残りを読み飛ばす
+                while b and not b.endswith(b"\n"):
+                    b = fh.readline(LOG_MAX_LINE)
+                yield None
+            elif b.strip():
+                yield b.decode("utf-8", "replace")
+
+
+class Hits:
+    """同じ場所(または同じ接続元の同じ操作)への記録を1行にまとめる。"""
+    def __init__(self):
+        self.rows, self.full = {}, False
+
+    def add(self, key, client, when, method=""):
+        r = self.rows.get(key)
+        if r is None:
+            if len(self.rows) >= LOG_MAX_KEYS:
+                self.full = True
+                return
+            r = self.rows[key] = {"n": 0, "post": 0, "first": when, "last": when, "clients": Counter()}
+        r["n"] += 1
+        r["post"] += method == "POST"
+        r["first"], r["last"] = min(r["first"], when), max(r["last"], when)
+        if client in r["clients"] or len(r["clients"]) < 1000:
+            r["clients"][client] += 1
+
+
+def stamp(t):
+    return t.strftime("%Y-%m-%d %H:%M")
+
+
+def hit_text(r):
+    span = stamp(r["first"]) + ("" if stamp(r["first"]) == stamp(r["last"]) else "〜" + stamp(r["last"]))
+    who = ", ".join(clean(k, 60) for k, _ in r["clients"].most_common(3))
+    more = len(r["clients"]) - 3
+    return "%d回(POST %d) %s 接続元 %s%s" % (r["n"], r["post"], span, who, " ほか%d" % more if more > 0 else "")
+
+
+def suspects_from(report):
+    """scan の report.json から、ファイルを指す検出だけを {相対パス: (重要度, 種別)} で返す。"""
+    try:
+        d = json.loads(Path(report).read_text("utf-8"))
+        found = d["findings"]
+        out = {}
+        for f in found:
+            rel = re.sub(r":\d+$", "", f["where"])
+            if f["severity"] == "INFO" or f["category"] in NOT_A_FILE or area_of(f) == "DBと管理者" or "/" not in rel and "." not in rel:
+                continue
+            if rel not in out or SEV[f["severity"]] < SEV[out[rel][0]]:
+                out[rel] = (f["severity"], f["category"])
+        return out
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise SystemExit("scan の report.json を読めません: %s (%s)" % (report, e))
+
+
+def admin_action(method, page, query):
+    """管理画面での、中身を変えられる操作。クエリの値はここに挙げたものだけを見る。"""
+    m = re.search(r"(?:^|&)action=([\w-]{1,40})", query)
+    act = m.group(1) if m else ""
+    if page == "update.php" and act in ("upload-plugin", "install-plugin", "upload-theme", "install-theme"):
+        return "プラグインの追加" if act.endswith("plugin") else "テーマの追加"
+    if page == "plugins.php" and act == "activate":
+        return "プラグインの有効化"
+    if method == "POST" and page in ("plugin-editor.php", "theme-editor.php"):
+        return "プログラムの編集"
+    if method == "POST" and page == "user-new.php":
+        return "ユーザーの追加"
+    return ""
+
+
+def cmd_logs(a):
+    out = safe_out(a.out, *[Path(p).resolve() for p in a.paths if Path(p).is_dir()])
+    known = []
+    for k in a.known_ip:
+        try:
+            known.append(ipaddress.ip_network(k, strict=False))
+        except ValueError:
+            raise SystemExit("--known-ip はIPアドレスか範囲で指定してください: %s" % k)
+    logins = {"/" + p.strip("/") for p in a.login_path}
+    rep = Report("アクセスログ 調査レポート", ", ".join(map(str, a.paths)))
+    suspects = suspects_from(a.scan) if a.scan else {}
+
+    # 古い順に読む。順番が違うと「失敗のあとの成功」を取り違える
+    order = []
+    for p in log_files(a.paths, rep):
+        try:
+            first = next((r for r in (parse_log_line(x) for _, x in zip(range(200), log_lines(p)) if x) if r), None)
+        except (OSError, EOFError, zlib.error) as e:
+            rep.gap("読めないログ: %s (%s)" % (p.name, e))
+            continue
+        if first:
+            order.append((first[1], str(p), p))
+        else:
+            rep.gap("アクセスログの形式として読めない: " + p.name)
+    order.sort(key=lambda x: x[:2])
+
+    total = bad = proxied = private = 0
+    days, prefixes = Counter(), Counter()
+    matched, up_ok, up_err, odd, plug, leaked = Hits(), Hits(), Hits(), Hits(), Hits(), Hits()
+    login, admin, actions, rest = Hits(), Hits(), Hits(), Hits()
+    fails, broke, probes = {}, {}, Counter()
+    lo = hi = None
+    ipkind = {}
+    for _, _, p in order:
+        try:
+            for line in log_lines(p):
+                total += 1
+                r = parse_log_line(line) if line else None
+                if r is None:
+                    bad += 1
+                    continue
+                client, when, method, path, query, status, size = r
+                lo, hi = min(lo or when, when), max(hi or when, when)
+                days[when.date()] += 1
+                if client not in ipkind and len(ipkind) < 200000:
+                    ip = to_ip(client)
+                    ipkind[client] = "proxy" if in_nets(ip, PROXY_NETS) else "private" if in_nets(ip, INNER_NETS) else ""
+                kind = ipkind.get(client, "")
+                proxied += kind == "proxy"
+                private += kind == "private"
+                if not method:
+                    continue
+                ok = 200 <= status < 300
+                pre, sep, rest_path = path.partition("/wp-")
+                if sep and pre.count("/") <= 3 and ok:
+                    prefixes[pre] += 1
+
+                # scan で見つかったファイルが開かれたか。サイトがサブフォルダにある場合も見る
+                if suspects and (ok or status in (304, 500)):
+                    cut = path.lstrip("/")
+                    for depth in range(4):
+                        if cut in suspects:
+                            if status != 304 or not PHP_EXT.search(cut):
+                                matched.add((cut, path[:len(path) - len(cut)].rstrip("/"), status == 500), client, when, method)
+                            break
+                        _, s, cut = cut.partition("/")
+                        if not s:
+                            break
+
+                low = path.lower()
+                name = low.rstrip("/").rsplit("/", 1)[-1]
+                php = re.search(r"^(.*?\.(?:php\d?|phtml|phar|pht|phps))(?:/|$)", path, re.I)
+                script = php.group(1) if php else ""
+                if "/wp-content/uploads/" in low and php:
+                    if ok and not (name == "index.php" and size == 0 and method != "POST"):
+                        up_ok.add(script, client, when, method)
+                    elif status == 500:
+                        up_err.add(script, client, when, method)
+                    elif not ok:
+                        probes["uploads内のPHPを探す"] += 1
+                    continue
+                if ok and size and method == "GET" and not low.startswith(("/.well-known/",)) and (
+                        re.search(r"/\.(?:env|git/|svn/|htpasswd|aws/|ssh/)", low) or not php and LEAK_NAME.search(name)):
+                    leaked.add(path, client, when, method)
+
+                if name == "xmlrpc.php" and method == "POST":
+                    probes["xmlrpc.phpへの送信"] += 1
+                if method == "POST" and (name == "wp-login.php" or re.search(r"/login_\d{5}/?$", low) or path.rstrip("/") in logins):
+                    act = re.search(r"(?:^|&)action=([\w-]+)", query)
+                    if act and act.group(1) != "login":
+                        continue
+                    if status in (301, 307, 308) or status >= 500:  # 転送、またはサイト側の故障。成否とは関係ない
+                        continue
+                    if status in (302, 303):
+                        n, _last = fails.pop(client, (0, None))
+                        login.add(client, client, when, method)
+                        if n >= BRUTE:
+                            broke[client] = [n, when, False]
+                    else:
+                        probes["ログインの失敗"] += 1
+                        n, last = fails.get(client, (0, when))
+                        if client not in fails and len(fails) >= LOG_MAX_KEYS:  # 24時間より古い失敗は、もう判定に使わない
+                            fails = {k: v for k, v in fails.items() if when - v[1] <= dt.timedelta(hours=24)}
+                        if client in fails or len(fails) < LOG_MAX_KEYS:
+                            fails[client] = (1 if when - last > dt.timedelta(hours=24) else n + 1, when)
+                    continue
+                am = re.search(r"/wp-admin/(?:network/|user/)?([\w-]*\.php)?$", low)
+                if am and (am.group(1) or "index.php") in ADMIN_OTHER:
+                    continue
+                if am and (am.group(1) or "index.php") in ADMIN_PAGES:
+                    page = am.group(1) or "index.php"
+                    if ok:
+                        admin.add(client, client, when, method)
+                        if client in broke and when - broke[client][1] <= dt.timedelta(hours=1):
+                            broke[client][2] = True
+                    act = admin_action(method, page, query)
+                    if act and status < 400:
+                        actions.add((client, act), client, when, method)
+                    continue
+                if method == "POST" and ok:
+                    route = low + "?" + urllib.parse.unquote(query).lower()
+                    rm = re.search(r"/wp/v2/(users|plugins)(?:[/&?]|$)", route)
+                    if rm and ("/wp-json/" in low or "rest_route=" in route) and status == 201:
+                        rest.add("ユーザーの追加(REST API)" if rm.group(1) == "users" else "プラグインの追加(REST API)", client, when, method)
+                if php and ok:
+                    if re.search(r"/wp-content/(?:plugins|themes|mu-plugins)/", low):
+                        if method == "POST":
+                            plug.add(script, client, when, method)
+                    elif "/wp-includes/" in low or "/wp-content/" in low or "/wp-admin/" in low:
+                        if size or method == "POST":
+                            odd.add(script, client, when, method)
+                    elif script.rsplit("/", 1)[-1].lower() not in CORE_ROOT_PHP:
+                        odd.add(script, client, when, method)
+        except (OSError, EOFError, zlib.error) as e:
+            rep.gap("途中までしか読めないログ: %s (%s)" % (p.name, e))
+
+    good = total - bad
+    rep.fact("ログ", "%d個 %d行(読めた行 %d)" % (len(order), total, good))
+    if not good:
+        rep.gap("読めるアクセスログがなく、侵入の跡は調べられていない")
+        rep.notes = LOG_NOTES
+        return finish(rep, out)
+    rep.fact("期間", "%s 〜 %s(%d日)" % (stamp(lo), stamp(hi), (hi.date() - lo.date()).days + 1))
+    rep.gap("%s より前のことは、このログからは分からない" % stamp(lo))
+    if bad:
+        rep.gap("形式が違って読めない行: %d / %d" % (bad, total))
+    empty = [lo.date() + dt.timedelta(days=i) for i in range((hi.date() - lo.date()).days + 1) if lo.date() + dt.timedelta(days=i) not in days]
+    if empty:
+        rep.gap("記録が1行もない日: %d日(%s%s)。ログが消された、止まっていた、または取り漏れ" % (len(empty), ", ".join(map(str, empty[:5])), " ほか" if len(empty) > 5 else ""))
+    masked = (proxied + private) * 2 > good
+    if masked:
+        rep.gap("接続元の多くが%sのIP。訪問者のIPではないため、接続元ごとの判定(ログインの連打など)は当てにならない" % ("Cloudflare" if proxied >= private else "サーバー内部"))
+    if not suspects:
+        rep.gap("scan の検出がない、または --scan の指定がなく、見つかったファイルとの突き合わせをしていない")
+    if any(h.full for h in (matched, up_ok, up_err, odd, plug, leaked, login, admin, actions, rest)) or len(fails) >= LOG_MAX_KEYS:
+        rep.gap("種類が多すぎるため、一部の記録をまとめ切れていない(上限 %d)" % LOG_MAX_KEYS)
+
+    bad_clients = set()
+
+    def emit(rows, sev, category, message, where=lambda k: k):
+        rows = sorted(rows, key=lambda kv: (-kv[1]["post"], -kv[1]["n"], str(kv[0])))
+        for k, r in rows[:LOG_MAX_ROWS]:
+            rep.add(sev, category, where(k), message, hit_text(r))
+        if len(rows) > LOG_MAX_ROWS:
+            rep.add(sev, category, "ほか%d件" % (len(rows) - LOG_MAX_ROWS), message + "(多いため省略)")
+
+    # 突き合わせ。サブフォルダ設置は、実際に使われている場所だけを認める
+    real, opened = {"": 1, **prefixes}, set()
+    joined = {}
+    for (rel, pre, err), r in matched.rows.items():
+        if pre in real:
+            joined[(rel, err)] = r
+            opened.add(rel)
+    for (rel, err), r in sorted(joined.items(), key=lambda kv: (SEV[suspects[kv[0][0]][0]], kv[0])):
+        sev, cat = suspects[rel]
+        entry = rel in CORE_ROOT_PHP or rel.startswith("wp-admin/")
+        if cat == "放置ファイル":
+            sev, msg = ("INFO", "放置ファイルを開こうとしてエラーになった") if err else ("HIGH", "公開領域に置かれたファイルが、外から取られた可能性")
+        elif not PHP_EXT.search(rel):
+            sev, msg = "MEDIUM" if sev == "MEDIUM" else "HIGH", "検査で見つかったファイルが、閲覧者に配信されていた"
+        elif entry:
+            sev, msg = "MEDIUM", "検査で見つかったファイル。普段から開かれる場所なので、アクセスだけでは判断できない"
+        else:
+            msg = "検査で見つかったファイルが、外から直接%s" % ("開かれ、エラーになった(動いた可能性は残る)" if err else "開かれていた")
+            if not err:
+                bad_clients.update(r["clients"])
+        rep.add(sev, "使われた形跡", rel, "%s(検査での種別: %s)" % (msg, cat), hit_text(r))
+    if suspects:
+        rep.fact("検査との突き合わせ", "検出したファイル %d個のうち、期間内に開かれた記録があるもの %d個" % (len(suspects), len(opened)))
+
+    seen = lambda k: any(k.endswith("/" + rel) for rel in opened)
+    for r in up_ok.rows.values():
+        bad_clients.update(r["clients"])
+    emit([x for x in up_ok.rows.items() if not seen(x[0])], "HIGH", "uploads内のPHP", "画像置き場のPHPが、エラーにならずに開かれていた")
+    emit([x for x in up_err.rows.items() if not seen(x[0])], "MEDIUM", "uploads内のPHP", "画像置き場のPHPを開いてエラーになった。ファイルがあり、動いた可能性")
+    emit([x for x in leaked.rows.items() if not seen(x[0])], "MEDIUM", "取られた可能性", "公開してはいけない種類の名前のファイルに、中身を返していた")
+    emit([x for x in odd.rows.items() if not seen(x[0])], "MEDIUM", "標準にないPHP", "WordPressで普段は直接開かれないPHPが、エラーにならずに開かれていた(用途の確認が必要)")
+    emit([x for x in plug.rows.items() if not seen(x[0])], "INFO", "プラグイン内のPHP", "プラグインやテーマのPHPに直接データが送られた(正規の機能のこともある)")
+
+    is_known = lambda c: in_nets(to_ip(c), known)
+    for c, (n, when, used) in sorted(broke.items(), key=lambda kv: kv[1][1]):
+        rep.add("HIGH" if used and not is_known(c) else "MEDIUM", "ログインの突破", c,
+                "%d回続けて失敗したあと、成功したと思われる記録%s" % (n, "と、その後の管理画面の表示" if used else ""), stamp(when))
+        if used:
+            bad_clients.add(c)
+    for (c, act), r in sorted(actions.rows.items(), key=lambda kv: kv[1]["first"]):
+        if c in admin.rows:  # ログインしていない人の要求も同じ応答になるため、管理画面を開けた接続元だけを見る
+            sev = "HIGH" if c in bad_clients and not masked else "INFO" if is_known(c) else "MEDIUM"
+            rep.add(sev, "管理画面での操作", c, act + ("。この接続元には、ほかの検出もある" if sev == "HIGH" else "。心当たりの確認が必要" if sev == "MEDIUM" else ""), hit_text(r))
+    for act, r in rest.rows.items():
+        rep.add("MEDIUM", "管理画面での操作", "REST API", act + "。心当たりの確認が必要", hit_text(r))
+    users = []
+    for c in set(login.rows) | set(admin.rows):
+        l, v = login.rows.get(c), admin.rows.get(c)
+        first, last = min(x["first"] for x in (l, v) if x), max(x["last"] for x in (l, v) if x)
+        users.append((first, c, "ログイン%d回 画面%d回 %s〜%s" % (l["n"] if l else 0, v["n"] if v else 0, stamp(first), stamp(last)), bool(v)))
+    users.sort(key=lambda u: (u[0], u[1]))
+    for first, c, text, viewed in users[:LOG_MAX_ROWS]:
+        if is_known(c):
+            continue
+        hot = c in bad_clients and viewed and not masked
+        rep.add("HIGH" if hot else "MEDIUM" if known and viewed else "INFO", "管理画面の利用", c,
+                "怪しいファイルを開いた接続元が、管理画面も使っていた" if hot else "管理画面を使った、またはログインに成功したと思われる接続元。本人の確認が必要", text)
+    if len(users) > LOG_MAX_ROWS:
+        rep.gap("管理画面を使った接続元が多く、先頭の%d件だけを載せた(全%d件)" % (LOG_MAX_ROWS, len(users)))
+    if admin.rows and not login.rows and not probes["ログインの失敗"]:
+        rep.gap("ログインの記録がない。ログイン画面のURLを変えている場合は --login-path で指定する")
+    for k, n in sorted(probes.items()):
+        rep.add("INFO", "外からの探り", k, "%d回。どのサイトにも来るもので、これだけでは侵入を意味しない" % n)
+    rep.notes = LOG_NOTES
+    return finish(rep, out)
+
+
+LOG_NOTES = [
+    "跡がないことは、侵入がなかった証明にはならない。ログは後から消せるうえ、保存期間も短い",
+    "送信の中身はログに残らない。ログインの成功は、応答の番号からの推定",
+    "情報が漏れたか、どこから入られたかは断定しない。必要なら専門の調査会社に頼む",
+]
+
+
+def cmd_summary(a):
+    """拾えたか・汚染・侵入の跡を1枚にまとめる。"""
+    case = Path(a.case).resolve() if a.case else None
+    if case and not case.is_dir():
+        raise SystemExit("フォルダがありません: %s" % case)
+
+    def load(given, sub):
+        p = Path(given) if given else case / sub / "report.json" if case else None
+        if p is None or not given and not p.is_file():
+            return None
+        try:
+            d = json.loads(p.read_text("utf-8"))
+            d["counts"]["HIGH"], d["facts"], d["not_checked"], d["findings"], d["areas"]
+            return d
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit("報告書を読めません: %s (%s)" % (p, e))
+    scan, logs = load(a.scan, "report"), load(a.logs, "report-logs")
+    if not scan and not logs:
+        raise SystemExit("scan か logs の report.json が必要です(--scan / --logs / --case)")
+
+    def state(findings, gaps, checked=True):
+        if not checked:
+            return "調べられなかった"
+        sev = {f["severity"] for f in findings}
+        head = "疑いのある跡が見つかった" if "HIGH" in sev else "人による確認が必要" if "MEDIUM" in sev else "見つからなかった"
+        return head + ("(調べられなかった項目あり)" if gaps else "")
+    rows = []
+    got = (case / "fetch-result.txt").read_text("utf-8").strip() if case and (case / "fetch-result.txt").is_file() else ""
+    rows.append(("1. データを拾えたか", "ファイル", {"match": "拾えた(移転元と全件一致)", "mismatch": "拾えたが、移転元と食い違いがある"}.get(
+        got, "拾えた(取り漏れの確認はしていない)" if scan and "ファイル" in scan["facts"] else "調べられなかった")))
+    rows.append(("", "DB", "拾えた" if scan and "DB" in scan["facts"] else "拾えていない"))
+    rows.append(("", "アクセスログ", "拾えた(%s)" % clean(logs["facts"]["期間"], 80) if logs and "期間" in logs["facts"] else "拾えていない"))
+    sf = scan["findings"] if scan else []
+    dbf = [f for f in sf if area_of(f) == "DBと管理者"]
+    db_ok = bool(scan) and scan["areas"].get("DBと管理者", "検査していない") != "検査していない"
+    filef = [f for f in sf if area_of(f) != "DBと管理者"]
+    rows.append(("2. 汚染されていないか", "ファイル", state(filef, scan and scan["not_checked"], bool(scan) and "ファイル" in scan["facts"])))
+    rows.append(("3. 不正アクセスの跡", "DB(管理者、自動処理、埋め込み)", state(dbf, False, db_ok)))
+    rows.append(("", "アクセスログ", state(logs["findings"] if logs else [], logs and logs["not_checked"], bool(logs) and "期間" in logs["facts"])))
+    esc = lambda s: re.sub(r"([\\`*_\[\]<>|#])", r"\\\1", clean(s, 300))
+    md = ["# 移す前の確認 まとめ", "", "**見つからなかったことは、安全であることの保証ではありません。**", "", "| 確認すること | 対象 | 結果 |", "|---|---|---|"]
+    md += ["| %s | %s | %s |" % r for r in rows]
+    for title, d in (("検査", scan), ("アクセスログ", logs)):
+        if d:
+            top = [f for f in d["findings"] if f["severity"] == "HIGH"]
+            md += ["", "## %s: 先に見るもの(HIGH %d件)" % (title, len(top)), ""]
+            md += ["- %s: %s — %s" % (esc(f["category"]), esc(f["where"]), esc(f["message"])) for f in top[:15]] or ["- なし"]
+            if len(top) > 15:
+                md.append("- ほか%d件は報告書を参照" % (len(top) - 15))
+    gaps = [(t, g) for t, d in (("検査", scan), ("アクセスログ", logs)) if d for g in d["not_checked"]]
+    md += ["", "## 調べられなかったこと(%d件)" % len(gaps), ""] + (["- %s: %s" % (t, esc(g)) for t, g in gaps[:40]] or ["- なし"])
+    if len(gaps) > 40:
+        md.append("- ほか%d件は報告書を参照" % (len(gaps) - 40))
+    out = safe_out(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.md").write_text("\n".join(md) + "\n", "utf-8")
+    for r in rows:
+        print("%s / %s: %s" % (r[0] or "  〃", r[1], r[2]))
+    print("まとめ: %s" % (out / "summary.md"))
+    return 1 if any("疑い" in r[2] or "確認が必要" in r[2] or "食い違い" in r[2] for r in rows) else 2
 
 
 # ---------------------------------------------------------------- HTML helpers
@@ -1479,6 +1965,19 @@ def main(argv=None):
     s.add_argument("--offline", action="store_true", help="公式チェックサムを取りに行かない")
     s.add_argument("--checksum-cache", help="取得したチェックサムの保存先")
     s.set_defaults(fn=cmd_scan)
+    g = sub.add_parser("logs", help="アクセスログから侵入の跡を探す(読み取り専用、通信なし)")
+    g.add_argument("paths", nargs="+", help="アクセスログのファイルかフォルダ(.gz も可)")
+    g.add_argument("--scan", metavar="REPORT_JSON", help="scan の report.json。見つかったファイルが開かれていたかを調べる")
+    g.add_argument("--known-ip", action="append", default=[], metavar="IP", help="自分たちのIPか範囲。それ以外の管理画面の利用を要確認にする")
+    g.add_argument("--login-path", action="append", default=[], metavar="PATH", help="変更したログイン画面のパス 例 /my-login")
+    g.add_argument("--out", required=True)
+    g.set_defaults(fn=cmd_logs)
+    m = sub.add_parser("summary", help="scan と logs の結果を1枚にまとめる")
+    m.add_argument("--case", help="scan/fetch.sh で作ったフォルダ")
+    m.add_argument("--scan", metavar="REPORT_JSON")
+    m.add_argument("--logs", metavar="REPORT_JSON")
+    m.add_argument("--out", required=True)
+    m.set_defaults(fn=cmd_summary)
     e = sub.add_parser("export", help="再構築したWordPressを静的ファイルへ書き出す")
     e.add_argument("--origin", required=True, help="手元のWordPress 例 http://127.0.0.1:8080")
     e.add_argument("--host", help="WordPressに設定した管理側ホスト名 例 cms.example.com")

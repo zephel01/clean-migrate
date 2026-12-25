@@ -4,6 +4,8 @@
 #   docker compose run --rm definitions   # ClamAVの定義を更新(通信あり、原本は渡さない)
 #   docker compose run --rm prepare       # 公式の照合情報だけを取る(通信あり)
 #   docker compose run --rm scan          # 本検査(通信なし、ClamAVあり)。結果は $CASE/report
+#   docker compose run --rm logs          # アクセスログ(通信なし)。結果は $CASE/report-logs
+#   docker compose run --rm summary       # 1枚のまとめ(通信なし)。結果は $CASE/report-summary
 name: clean-migrate-scan
 x-common: &common
   build: { context: .., dockerfile: scan/Dockerfile }
@@ -28,3 +30,13 @@ services:
     network_mode: none
     command: ["scan", "/in", "--sql", "/db/${DB:-db.sql.gz}", "--offline", "--clamav", "--checksum-cache", "/cache", "--out", "/out"]
     volumes: ["${CASE:?}/files:/in:ro", "${CASE:?}/db:/db:ro", "${CASE:?}/cache:/cache:ro", "${CASE:?}/report:/out", "./clamav-db:/var/lib/clamav:ro"]
+  logs:
+    <<: *common
+    network_mode: none
+    command: ["logs", "/logs", "--scan", "/report/report.json", "--out", "/out"]
+    volumes: ["${CASE:?}/logs:/logs:ro", "${CASE:?}/report:/report:ro", "${CASE:?}/report-logs:/out"]
+  summary:
+    <<: *common
+    network_mode: none
+    command: ["summary", "--case", "/case", "--out", "/out"]
+    volumes: ["${CASE:?}:/case:ro", "${CASE:?}/report-summary:/out"]

@@ -1,0 +1,38 @@
+name: 誤検知・見逃し
+description: 正常なものが検出された、または検出されるはずのものが出なかった
+labels: ["detection"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **お客様や自分のサイトのファイル、DB、ログ、`report.md`、認証情報は貼らないでください。** このIssueは誰でも読めます。
+        貼るのは `share.txt` だけで十分です。
+  - type: dropdown
+    id: kind
+    attributes:
+      label: どちらですか
+      options: ["誤検知(正常なのに検出された)", "見逃し(検出されなかった)"]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 何が、どう検出されましたか
+      description: 種別と内容の列を書いてください。公開されているプラグインやテーマなら、その名前と版も助かります。見逃しは、実物ではなく無害な例で説明してください
+    validations:
+      required: true
+  - type: textarea
+    id: share
+    attributes:
+      label: share.txt の内容
+      description: 出力先フォルダにできる要約です。貼る前に、見られて困るものがないか目を通してください
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: 確認
+      options:
+        - label: サイト名、URL、IPアドレス、メールアドレス、パスワードを書いていません
+          required: true

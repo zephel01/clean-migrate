@@ -1,0 +1,42 @@
+name: 動かない・エラーになる
+description: コマンドが止まる、読めないログやダンプがある
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **お客様や自分のサイトのファイル、DB、ログ、`report.md`、認証情報は貼らないでください。** このIssueは誰でも読めます。
+        貼るのは `share.txt` だけで十分です。
+  - type: textarea
+    id: command
+    attributes:
+      label: 実行したコマンドと、出たエラー
+      description: フォルダ名やドメインは「example」などに置き換えてください
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 環境
+      placeholder: 例 Ubuntu 26.04 / Python 3.14 / ログはサーバー会社の管理画面から取得
+  - type: textarea
+    id: logline
+    attributes:
+      label: 読めないログの場合は、形が分かる1行
+      description: IPを 192.0.2.1 に、URLを /example に置き換えてください
+      render: text
+  - type: textarea
+    id: share
+    attributes:
+      label: share.txt の内容
+      description: 出力先フォルダにできる要約です。貼る前に、見られて困るものがないか目を通してください
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: safe
+    attributes:
+      label: 確認
+      options:
+        - label: サイト名、URL、IPアドレス、メールアドレス、パスワードを書いていません
+          required: true
