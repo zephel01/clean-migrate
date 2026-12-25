@@ -182,7 +182,39 @@ python3 tool/cleanmig.py dns example.com --ct --out work/reports/dns
 | 「DNSSEC」 | 今の管理会社で無効にする。消えるまで1日ほど待ち、もう一度 `dns` で確かめる |
 | 「SPF」の `a` や `mx` | メールを送っているサーバーのIPを `ip4:` で書く形に直す |
 
-### 6-2. Cloudflareにドメインを足す
+### 6-2. 証明書を調べる
+
+`https` で開くための証明書は、**引っ越し先ごとに新しく作ります。古いものは持っていきません。** 旧サーバーの秘密鍵は、漏れている前提で扱います。
+
+```bash
+python3 tool/cleanmig.py cert example.com www.example.com mail.example.com:993 --out work/reports/cert
+```
+
+メールの名前と番号は、メールソフトの設定に書いてあるものを使います。
+
+**どこで、誰が作るか**
+
+| 使う場所 | 作る人 | すること |
+|---|---|---|
+| この手順の静的サイト | Cloudflareが自動で作り、更新もする | **なし** |
+| Access・Tunnelの管理画面 | Cloudflareが自動(ドメイン本体と1段目まで) | なし。名前を1段にする |
+| 「DNSのみ」で、今のサーバーのまま使う名前 | 今のサーバー会社 | そのまま。下の「更新」に注意 |
+| プロキシを通して、今のサーバーを使う名前 | 手前はCloudflare、奥は今のサーバー会社 | 両方要る。暗号化モードは「フル(厳密)」にする |
+| メール | メールサービスの会社 | メールソフトのサーバー名を、サービスの案内どおりに変える |
+| CloudFront(AWS) | AWSのACM(us-east-1) | 確認用のCNAMEをDNSに足し、消さずに残す |
+
+- [ ] HIGHがない。今の証明書に、知らない名前や、忘れていた名前が入っていない
+
+| 出たもの | すること |
+|---|---|
+| `dns` の「CAA」がMEDIUM | 今のDNSが、証明書を作ってよい会社を絞っている。`letsencrypt.org`、`pki.goog`、`ssl.com` を足す。足さないと、新しい証明書を作れないことがある |
+| 「https必須(HSTS)」 | 証明書ができる前に切り替えると、一度来た人は開けなくなる。先に証明書ができているのを確かめる |
+| 「期限が近い」 | 切り替えの前に、今の会社で更新を済ませる |
+| 会社名の入った証明書、期限の長い証明書 | 会社名の表示が必要かを確かめる。無料プランとProでは、買った証明書をCloudflareに入れられない |
+
+**更新で止まりやすいところ**: 今のサーバーの証明書が「DNSに書き込んで確認する方式」で自動更新されていると、ネームサーバーを変えたあと、更新だけが静かに失敗します。切り替えてから1か月後と、期限の前に、もう一度 `cert` を実行してください。
+
+### 6-3. Cloudflareにドメインを足す
 
 1. ダッシュボードでドメインを追加し、無料プランを選ぶ。既存のレコードが自動で取り込まれるが、**よくある名前を当てているだけ**なので、全部は入らない
 2. 下の表と `dns-before.txt` を見て、足りないレコードを手で足す
@@ -211,7 +243,7 @@ python3 tool/cleanmig.py dns example.com --zone-file ~/Downloads/example.com.txt
 
 DKIMを使っているのに見つからないと出たら、メール会社の画面でセレクタ名を調べ、`--selector <名前>` を付けてもう一度実行します。
 
-### 6-3. ネームサーバーだけ変える(1回目)
+### 6-4. ネームサーバーだけ変える(1回目)
 
 ドメインを買った会社の画面で、ネームサーバーをCloudflareに指定された2つに変えます。**サイトもメールも、中身は今のままです。**
 
@@ -222,7 +254,9 @@ DKIMを使っているのに見つからないと出たら、メール会社の�
 
 数日、このまま様子を見ます。
 
-### 6-4. Webだけ向け替える(2回目)
+### 6-5. Webだけ向け替える(2回目)
+
+先に、Cloudflareの証明書ができているのを確かめます。ダッシュボードの「SSL/TLS」→「エッジ証明書」が「アクティブ」なら大丈夫です。ネームサーバーを変えてから、15分から24時間ほどかかります。
 
 本番の住所で書き出し、公開します。`example.com` と `www.example.com` のうち、今まで使っていたほうを `--public` に書きます。
 
@@ -235,6 +269,7 @@ python3 tool/cleanmig.py deploy work/dist --name my-site --domain www.example.co
 予行が通ったら、CloudflareのDNSで、**Webに使っている行(`www` やドメイン本体のA・AAAA・CNAME)だけ**を控えてから消し、すぐに `--apply` を付けて公開します。**`mail`、MX、TXTには触りません。**
 
 - [ ] サイトが新しいほうになった(シークレットウィンドウと、スマホの回線で確かめる)
+- [ ] もう一度 `cert` を実行し、HIGHがない。発行元が新しくなった
 - [ ] メールの送信と受信ができる
 - [ ] もう一方の住所(`www` あり / なし)から来た人も開ける。開けなければ、Cloudflareの「ルール」でリダイレクトを作る
 
@@ -268,7 +303,7 @@ python3 tool/cleanmig.py deploy work/dist --name my-site --domain www.example.co
 | **Google Workspaceへ移す** | 仕事で使う人、複数人で使う人 | 有料。過去のメールも移せる |
 | Cloudflare Email Routingで転送する | 個人や、問い合わせを受けるだけの人 | 受け取って、Gmailなどへ転送するだけ。メールの置き場はなく、過去のメールも移せない |
 
-- すでにGoogle Workspaceを使っているなら、メールは移りません。MX・SPF・DKIM・DMARCを6-2でそのまま写すだけです。
+- すでにGoogle Workspaceを使っているなら、メールは移りません。MX・SPF・DKIM・DMARCを6-3でそのまま写すだけです。
 - 自宅やDockerに、自前のメールサーバーを立てるのはすすめません。迷惑メールとして扱われやすく、止まったときの影響も大きいためです。
 - **レンタルサーバーのメールを、パソコンのGmailに取り込んで(POPで)読んでいる人へ**: Gmailのこの機能は、2027年1月に終わります。転送に変えるか、上の表から選び直してください。
 
@@ -296,7 +331,7 @@ python3 tool/cleanmig.py deploy work/dist --name my-site --domain www.example.co
 
 ```bash
 dc up -d            # 起動して、http://localhost:8080/wp-admin/ で書く
-# 書き終えたら、6-4の export と deploy をもう一度(書き出し先は新しい空のフォルダにする)
+# 書き終えたら、6-5の export と deploy をもう一度(書き出し先は新しい空のフォルダにする)
 dc stop             # 使わないときは止める
 ```
 
@@ -340,6 +375,7 @@ Cloudflare Containersにそのまま置くことはできません。止まる�
 |---|---|
 | 3の取り込みから、書き出し、公開前検査まで | Docker(Linux)で確認。プラグインの新規取得は、この試験では通信の制限で未確認 |
 | `dns` | 実在するドメインの読み取りと、架空の設定での判定を確認。**実際の切り替えには、まだ使っていない** |
+| `cert` | 実在するサイトと、期限切れなどの試験用サイトで確認 |
 | 9の構成 | 実環境で確認 |
 | 4のログイン、5の仮公開、7のメール | 公式の説明にもとづく。**通しでは未確認** |
 
@@ -352,6 +388,11 @@ Cloudflare Containersにそのまま置くことはできません。止まる�
 - 自動取り込みで見つかるもの: https://developers.cloudflare.com/dns/zone-setups/reference/dns-quick-scan/
 - 無料の証明書の範囲: https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/
 - 静的サイトの証明書: https://developers.cloudflare.com/workers/configuration/routing/custom-domains/
+- 証明書ができるまでの時間: https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/enable-universal-ssl/
+- 証明書の発行元: https://developers.cloudflare.com/ssl/reference/certificate-authorities/
+- 発行元の制限(CAA): https://developers.cloudflare.com/ssl/edge-certificates/caa-records/
+- 買った証明書を入れられるプラン: https://developers.cloudflare.com/ssl/edge-certificates/custom-certificates/
+- 暗号化モード: https://developers.cloudflare.com/ssl/origin-configuration/ssl-modes/
 - Email Routingの条件: https://developers.cloudflare.com/email-service/configuration/domains/
 - cf CLIのログイン: https://developers.cloudflare.com/cf/get-started/
 - GmailのPOP取り込みの終了: https://support.google.com/mail/answer/17101213?hl=en
