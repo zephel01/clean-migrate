@@ -9,7 +9,7 @@ shift $((OPTIND - 1))
 [ $# -eq 3 ] || { sed -n '2,3p' "$0"; exit 2; }
 target=$1 remote=$2 out=$3
 [ ! -e "$out/original.tar" ] || { echo "すでに原本があります: $out/original.tar"; exit 1; }
-mkdir -p "$out"/{db,report,cache} "$(dirname "$0")/clamav-db"
+mkdir -p "$out"/{db,logs,report,report-logs,report-summary,cache} "$(dirname "$0")/clamav-db"
 q=$(printf '%q' "$remote")
 run() { ssh -p "$port" ${key[@]+"${key[@]}"} "$target" "$1"; }
 
@@ -25,7 +25,7 @@ mkdir "$out/files"
 tar -xf "$out/original.tar" -C "$out/files" --no-same-owner --no-same-permissions
 find "$out/files" -type f -exec chmod 0444 {} +
 echo "4/4 移転元と突き合わせ"
-(cd "$out/files" && LC_ALL=C sha256sum --quiet -c ../remote.sha256) && echo "一致: 取り漏れなし" \
-  || { echo "不一致があります。取得中に更新された可能性があるので、差分を確認してください"; exit 1; }
+(cd "$out/files" && LC_ALL=C sha256sum --quiet -c ../remote.sha256) && { echo match > "$out/fetch-result.txt"; echo "一致: 取り漏れなし"; } \
+  || { echo mismatch > "$out/fetch-result.txt"; echo "不一致があります。取得中に更新された可能性があるので、差分を確認してください"; exit 1; }
 chmod 0444 "$out/original.tar" "$out/remote.sha256"
-echo "次: DBの書き出し(.sql か .sql.gz)を $out/db/ に置く"
+echo "次: DBの書き出し(.sql か .sql.gz)を $out/db/ に、アクセスログを $out/logs/ に置く"
