@@ -51,6 +51,8 @@ If you suspect the backup is infected, do not examine it on your everyday machin
 
 ## Next step: republish without carrying over the contamination
 
+If you work alone and only need your own PC and Cloudflare, follow [Getting started](docs/getting-started.ja.md) (in Japanese) from the top. It also covers switching DNS and what to do about email.
+
 After checking, the same tool can take you further: reinstall core, themes and plugins from official sources, bring over only the inspected images and database, and publish the site as static files. This part is optional.
 
 ### Before and after
@@ -73,6 +75,7 @@ After editing a post, export and deploy again to update the public site.
 | `scan` | The given folder and SQL dump (and your local ClamAV with `--clamav`) | In `--out`: the report, a plugin reinstall list and theme review sheets | api.wordpress.org and downloads.wordpress.org, sending only version numbers and plugin/theme folder names, to compare files and check for withdrawn plugins. Nothing with `--offline` |
 | `logs` | The given access logs and the `scan` result | Report in `--out` | Nothing |
 | `summary` | The `scan` and `logs` results | Summary in `--out` | Nothing |
+| `dns` | Publicly visible DNS of the given domain (and, with `--zone-file`, a file exported from Cloudflare) | In `--out`: the report and a copy of the current DNS | cloudflare-dns.com, sending only the names to look up. With `--ct`, also crt.sh, sending the domain name |
 | `export` | Pages of the given WordPress | An empty `--out` folder | Only the single `--origin` |
 | `gate` | The folder to publish | Report in `--out` | Nothing |
 | `deploy` | The folder to publish | A copy of the release in `--work` | Dry run: npm, to get the cf CLI. `--apply`: Cloudflare or AWS |
@@ -109,7 +112,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 `deploy` refuses to publish while `gate` reports a HIGH finding. Approve external scripts you recognize one at a time with `--allow-host`.
 
-Exit codes of `scan` / `logs` / `gate`: 0 = nothing found, 1 = HIGH or MEDIUM findings, 2 = nothing found, but some items were not checked.
+Exit codes of `scan` / `logs` / `dns` / `gate`: 0 = nothing found, 1 = HIGH or MEDIUM findings, 2 = nothing found, but some items were not checked.
 
 The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japanese).
 
@@ -119,10 +122,10 @@ The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japa
 |---|---|
 | `tool/` | `cleanmig.py` and its automated tests |
 | `scan/` | Retrieval script and the isolated inspection container |
-| `cms/` | Admin-side WordPress that runs behind Access |
+| `cms/` | WordPress for writing: `local.yaml` for your own PC only, `compose.yaml` for running behind Access |
 | `infra/cloudflare/` | Terraform for the WAF, Access and Tunnel |
 | `infra/aws/` | CloudFormation for a private S3 bucket and CloudFront |
-| `docs/` | Migration guide |
+| `docs/` | Getting started and the migration guide (Japanese) |
 
 ## What has been tested
 
@@ -130,6 +133,8 @@ The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japa
 |---|---|
 | Scan, static export, pre-publish check | Tested in a simulated environment |
 | Access log analysis | Tested on logs produced by a real WordPress 7.2 on Apache, and on one million synthetic lines. **Not tested on real logs from a shared hosting provider** |
+| DNS check before switching (`dns`) | Tested by reading real domains and on made-up settings. **Not yet used for a real switch** |
+| WordPress on your own PC (`cms/local.yaml`) | Tested in Docker on Linux, from importing an old database to static export and the pre-publish check. Not tested on Mac or Windows |
 | Inspection in the isolated container | Tested on a real machine (Ubuntu) |
 | Publishing to Cloudflare, Access, WordPress behind Tunnel | Tested in a live environment |
 | WAF custom rules and rate limit | Tested in a live environment (Free plan) |
@@ -158,6 +163,7 @@ The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japa
 - The container in `scan/` has been tested on Ubuntu 26.04 with Docker, and nowhere else.
 - On a clean WordPress 7.2 (Japanese) with 10 popular plugins and extra themes, more than 22,000 files, there were no HIGH or MEDIUM false positives.
 - It does not detect attacks that exploit image files themselves.
+- `dns` checks only publicly visible records. It cannot find records whose names it does not know, so compare with the list in your current DNS provider. It does not check email contents or forwarding settings.
 - Search, comments, member features and shopping carts do not work on a static site. Forms need a separate endpoint.
 - Only MySQL / MariaDB dumps are supported, and the whole dump is read into memory.
 

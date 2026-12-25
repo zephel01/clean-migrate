@@ -1,5 +1,6 @@
 __pycache__/
 .env
+*.env
 *.tfvars
 *.tfstate*
 .terraform/
@@ -11,3 +12,4 @@ dist/
 clamav-db/
 case-*/
 *.tar
+backup-uploads/

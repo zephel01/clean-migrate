@@ -331,6 +331,91 @@ class Logs(Base):
             self.assertIn(w, md)
 
 
+class Dns(Base):
+    """架空のドメイン。DNSには問い合わせず、決めた答えを返す。"""
+    BASE = {("example.jp", "NS"): ["ns1.host.example"], ("example.jp", "A"): ["192.0.2.1"], ("www.example.jp", "CNAME"): ["example.jp"],
+            ("example.jp", "MX"): ["10 mail.example.jp"], ("mail.example.jp", "A"): ["192.0.2.1"],
+            ("example.jp", "TXT"): ["v=spf1 include:_spf.host.example ~all"], ("s1._domainkey.example.jp", "TXT"): ["v=DKIM1; p=" + "A" * 300]}
+    ZONE = """;; Domain:     example.jp.
+$ORIGIN example.jp.
+example.jp.\t3600\tIN\tSOA\ta.ns.cloudflare.com. dns.cloudflare.com. 1 10000 2400 604800 3600
+example.jp.\t86400\tIN\tNS\ta.ns.cloudflare.com.
+example.jp.\t1\tIN\tA\t192.0.2.1 ; cf_tags=cf-proxied:true
+www.example.jp.\t1\tIN\tCNAME\texample.jp. ; cf_tags=cf-proxied:true
+mail\t1\tIN\tA\t192.0.2.1 ; cf_tags=cf-proxied:%s
+@\t1\tIN\tMX\t10 mail.example.jp.
+@\t1\tIN\tTXT\t"v=spf1 include:_spf.host.example ~all"
+s1._domainkey\t1\tIN\tTXT\t"v=DKIM1; p=%s" "%s"
+"""
+
+    def dns(self, records, zone=None, *opts):
+        def fake(name, kind):
+            return [(k, v, 3600) for (n, k), vals in records.items() if n == name and k in (kind, "CNAME") for v in vals]
+        if zone is not None:
+            (self.t / "z.txt").write_text(zone, "utf-8")
+            opts += ("--zone-file", self.t / "z.txt")
+        with mock.patch.object(c, "doh", side_effect=fake):
+            run("dns", "example.jp", "--out", self.t / "r", *opts)
+        self.r = json.loads((self.t / "r/report.json").read_text("utf-8"))
+        return {(f["severity"], f["category"], f["where"]) for f in self.r["findings"]}
+
+    def test_complete_copy_is_quiet(self):
+        got = self.dns(self.BASE, self.ZONE % ("false", "A" * 250, "A" * 50))
+        self.assertEqual({x for x in got if x[0] != "INFO"}, set())
+        self.assertIn(("INFO", "メールの届け先", "mail.example.jp"), got)
+        self.assertIn("192.0.2.1", (self.t / "r/dns-before.txt").read_text("utf-8"))
+
+    def test_proxied_mail_and_missing_records(self):
+        z = self.ZONE % ("true", "A" * 250, "A" * 49)  # 鍵が1文字違う
+        z = "\n".join(x for x in z.splitlines() if "MX" not in x)
+        got = self.dns(self.BASE, z)
+        self.assertEqual({x for x in got if x[0] != "INFO"}, {("HIGH", "写し漏れ", "example.jp MX"), ("HIGH", "写し漏れ", "s1._domainkey.example.jp TXT"), ("HIGH", "プロキシ", "mail.example.jp")})
+
+    def test_shapes_that_stop_mail(self):
+        r = {**self.BASE, ("example.jp", "MX"): ["0 example.jp"], ("example.jp", "DS"): ["1 13 2 AB"], ("example.jp", "TXT"): ["v=spf1 a mx ~all"]}
+        got = self.dns(r)
+        self.assertTrue({("HIGH", "メールの届け先", "example.jp"), ("HIGH", "DNSSEC", "example.jp"), ("MEDIUM", "SPF", "example.jp")} <= got)
+        r = {**self.BASE, ("mail.example.jp", "CNAME"): ["example.jp"]}
+        r.pop(("mail.example.jp", "A"))
+        self.assertIn(("HIGH", "メールの届け先", "mail.example.jp"), self.dns(r))
+
+    def test_nested_subdomains(self):
+        r = {**self.BASE, ("shop.example.jp", "A"): ["192.0.2.1"], ("www.shop.example.jp", "A"): ["192.0.2.1"], ("a.dev.example.jp", "A"): ["192.0.2.2"]}
+        with mock.patch.object(c, "ct_names", return_value=["dev.example.jp", "a.dev.example.jp", "gone.example.jp"]):
+            got = self.dns(r, None, "--ct")
+        self.assertEqual({x for x in got if x[1] == "二重のサブドメイン"}, {("MEDIUM", "二重のサブドメイン", "www.shop.example.jp"), ("MEDIUM", "二重のサブドメイン", "a.dev.example.jp")})
+        z = self.ZONE % ("false", "A" * 250, "A" * 50) + "shop\t1\tIN\tA\t192.0.2.1\nwww.shop\t1\tIN\tA\t192.0.2.1 ; cf_tags=cf-proxied:true\n"
+        with mock.patch.object(c, "ct_names", side_effect=OSError("503")):
+            got = self.dns(r, z, "--ct", "--name", "a.dev")
+        self.assertTrue({("HIGH", "二重のサブドメイン", "www.shop.example.jp"), ("MEDIUM", "写し漏れ", "a.dev.example.jp A")} <= got)
+        self.assertTrue(any("公開記録を読めなかった" in g for g in self.r["not_checked"]))
+
+    def test_certificate_log_names(self):
+        rows = [{"name_value": "*.a.example.jp\nWWW.b.example.jp"}, {"name_value": "example.jp"}, {"name_value": "evil.jp\nx@example.jp"}]
+        with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(json.dumps(rows).encode())):
+            self.assertEqual(c.ct_names("example.jp"), ["a.example.jp", "www.b.example.jp"])
+
+    def test_wildcard_is_not_counted_as_records(self):
+        with mock.patch.object(c, "doh", side_effect=lambda n, k: [(k, "192.0.2.9", 60)] if k in ("A", "NS") else []):
+            run("dns", "example.jp", "--out", self.t / "r")
+        r = json.loads((self.t / "r/report.json").read_text("utf-8"))
+        self.assertIn("何でも受けるレコード", {f["category"] for f in r["findings"]})
+        self.assertEqual(r["facts"]["見つかったレコード"], "2件")
+
+    def test_input_errors(self):
+        for bad in ("http://example.jp", "example", "-x.jp"):
+            with self.assertRaises(SystemExit):
+                run("dns", "--out", self.t / "r", "--", bad)
+        with self.assertRaises(SystemExit):  # www を付けたとき
+            self.dns({})
+        with self.assertRaises(SystemExit):  # 別のドメインのファイル
+            self.dns(self.BASE, "other.example.\t1\tIN\tA\t192.0.2.1\n")
+
+    def test_txt_is_normalized(self):
+        self.assertEqual(c.rr_value("TXT", '"v=DKIM1; p=AB" "CD\\;"'), "v=DKIM1; p=ABCD;")
+        self.assertEqual(c.rr_value("MX", "10 Mail.Example.JP."), "10 mail.example.jp")
+
+
 class Export(Base):
     def test_crawl(self):
         pages = {"/": ("text/html", '<a href="https://cms.example.com/%E6%96%BD/">a</a><link rel="stylesheet" href="/s.css?ver=1">'
@@ -394,6 +479,13 @@ class Deploy(Base):
         self.assertEqual({e["DO_NOT_TRACK"] for e in envs}, {"1"})
         self.assertEqual(calls[-1][-1], "--dry-run")
         self.assertFalse((d / "_headers").exists())
+
+    def test_preview_is_not_indexed(self):
+        for opts, want in ((("--workers-dev",), True), (("--domain", "www.example.com"), False)):
+            w = self.t / ("w%d" % want)
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="")):
+                run("deploy", self.site(), "--name", "my-site", *opts, "--work", w)
+            self.assertEqual("noindex" in next(w.glob("release-*/site/_headers")).read_text("utf-8"), want)
 
     def test_account_is_pinned(self):
         with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="")):
