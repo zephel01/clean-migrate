@@ -13,6 +13,11 @@ terraform {
 
 # 認証は環境変数 CLOUDFLARE_API_TOKEN
 
+# ドメイン名を取り、ホスト名が1段かどうかを確かめるために使う
+data "cloudflare_zone" "this" {
+  zone_id = var.zone_id
+}
+
 locals {
   public_hosts = join(" ", [for h in var.public_hostnames : "\"${h}\""])
   protected = merge(
@@ -32,6 +37,17 @@ resource "cloudflare_zero_trust_access_policy" "allow" {
   # IdPが認証方式(amr)を渡す場合だけ指定する。渡さないIdPで指定すると誰も入れない
   require          = each.key == "cms" && var.cms_auth_method != null ? [{ auth_method = { auth_method = var.cms_auth_method } }] : []
   session_duration = "8h"
+
+  # 二重のサブドメイン(a.b.example.com)は無料の証明書では開けず、Accessの画面も出ない。作る前に止める
+  lifecycle {
+    precondition {
+      condition = (
+        endswith(each.value.host, ".${data.cloudflare_zone.this.name}") &&
+        !strcontains(trimsuffix(each.value.host, ".${data.cloudflare_zone.this.name}"), ".")
+      )
+      error_message = "Accessで守るホスト名は ${data.cloudflare_zone.this.name} の1段下にしてください(例 cms.${data.cloudflare_zone.this.name})。指定された名前: ${each.value.host}"
+    }
+  }
 }
 
 resource "cloudflare_zero_trust_access_application" "app" {

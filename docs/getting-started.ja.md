@@ -203,9 +203,10 @@ python3 tool/cleanmig.py dns example.com --zone-file ~/Downloads/example.com.txt
 
 **二重のサブドメインは、写したあとも注意が要ります。** Cloudflareの無料の証明書は `example.com` と1段目(`shop.example.com`)までで、`a.b.example.com` や `www.shop.example.com` には効きません。プロキシ(オレンジの雲)、Access、Tunnelを通すと、`ERR_SSL_VERSION_OR_CIPHER_MISMATCH` と出て開けなくなります。
 
+- **まず、その名前がまだ要るかを考える。** 昔の設定が残っているだけなら、写さずに終わりにする。`www.shop.example.com` は `shop.example.com` があれば足りることが多い。使われているかは、アクセスログと担当者に確かめる
 - 今のサーバーのまま使う名前: 「DNSのみ」にしておけば、今までどおり開ける
 - 新しく決める名前: `cms-shop.example.com` のように、1段にする
-- どうしても二重のまま使う: 有料の証明書(Advanced Certificate Manager)を足す
+- どうしても二重のまま使う(部署や顧客ごとに名前を分ける決まりがある、など): 有料の証明書(Advanced Certificate Manager)を足す
 - 例外: この手順の `deploy` で静的サイトとして公開する名前は、専用の証明書が自動で作られるため、二重でも使える
 
 DKIMを使っているのに見つからないと出たら、メール会社の画面でセレクタ名を調べ、`--selector <名前>` を付けてもう一度実行します。
@@ -311,7 +312,7 @@ dc cp wordpress:/var/www/html/wp-content/uploads backup-uploads
 ほかのPCから書きたい、2人以上で書きたいときは、手元のDockerをTunnelでつなぎ、Accessで許可した人だけを通します。ポートは開けません。
 
 - 使うのは `cms/local.yaml` ではなく、`cms/compose.yaml` です。データは別の入れ物になるので、8の控えを3と同じ手順で入れ直します(`search-replace` では、`http://localhost:8080` を管理用の `https://cms.example.com` に変えます)。
-- 管理用のホスト名は `cms.example.com` のように**1段にします**。`cms.shop.example.com` のような二重の名前は、Accessの設定はできても、無料の証明書では開けません。
+- 管理用のホスト名は `cms.example.com` のように**1段にします**。`cms.shop.example.com` のような二重の名前は、無料の証明書では開けないため、設定の時点でエラーになって止まります。
 - 設定の手順は、[移行手順書](migration-guide.ja.md)の6にあります。**PCの電源が切れている間は書けませんが、公開しているサイトには影響しません。**
 
 こちらはTerraformで設定するため、APIトークンが要ります。権限は次のとおりです。**対象は「すべてのアカウント」「すべてのゾーン」にせず、使う1つに絞ります。**

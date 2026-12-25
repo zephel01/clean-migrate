@@ -1764,7 +1764,7 @@ def cmd_dns(a):
     webs = {n for n, k in list(now) + list(zone or {}) if k in ("A", "AAAA", "CNAME") and n.endswith("." + domain) and "_" not in n and n not in mail_hosts}
     for n in sorted(n for n in webs if n[:-len(domain) - 1].count(".") >= 1):
         rep.add("HIGH" if n in proxied else "MEDIUM", "二重のサブドメイン", n,
-                ("プロキシ(オレンジの雲)になっている。" if n in proxied else "") + "Cloudflareの無料の証明書は1段目までなので、プロキシやAccess、Tunnelを通すとhttpsで開けない。「DNSのみ」のままにするか、1段の名前に変えるか、有料の証明書を使う")
+                ("プロキシ(オレンジの雲)になっている。" if n in proxied else "") + "Cloudflareの無料の証明書は1段目までなので、プロキシやAccess、Tunnelを通すとhttpsで開けない。まだ使う名前かを確かめ、不要なら写さない。使うなら1段の名前に変えるか、「DNSのみ」のままにする")
     if (domain, "CAA") in now:
         rep.add("INFO", "CAA", domain, "証明書の発行元を制限している。新しい公開先の発行元が含まれるか確かめる", ", ".join(now[(domain, "CAA")]))
     slow = sorted("%s %s=%d秒" % (n, k, t) for (n, k), t in ttls.items() if (n, k) in now and k in ("A", "AAAA", "CNAME", "MX") and t > 3600)

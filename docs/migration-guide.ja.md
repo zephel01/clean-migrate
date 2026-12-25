@@ -185,7 +185,7 @@ terraform init && terraform plan -out tfplan   # 内容を読む
 terraform apply tfplan
 ```
 
-- ホスト名は `cms.example.com` のように1段にする。二重のサブドメインは、無料の証明書では開けない。
+- ホスト名は `cms.example.com` のように1段にする。二重のサブドメインは無料の証明書では開けないため、`plan` の時点でエラーにして止める。
 - WAFは既定で触らない。`manage_waf = true` にすると**ゾーンの既存カスタムルールを置き換える**ため、先に既存ルールを確認して取り込む。
 - `terraform plan` に `403 Forbidden` の警告が出たら、トークンに「ゾーン WAF: 編集」が足りない。件数が正しく見えても `apply` は失敗する。
 - レート制限は `/wp-login.php` だけを見て、ホスト名では絞らない(Freeプランの制限)。**同じゾーンにほかのWordPressがあれば、そこにも効く。** 止めるのは10秒間だけで、連打を遅くするもの。ログインを守る本体はAccess。

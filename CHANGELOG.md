@@ -10,6 +10,7 @@
 - `logs`: アクセスログから侵入の跡を探す。`scan` で見つけたファイルが開かれていたかの突き合わせ
 - `summary`: 「拾えたか・汚染・侵入の跡」を1枚にまとめる
 - `dns`: DNSを切り替える前に、メールが止まる形、写し漏れ、メール用の名前のプロキシ、二重のサブドメインを知らせる
+- Accessで守るホスト名が二重のサブドメインのときは、`terraform plan` で止める
 - `cms/local.yaml`: 自分のPCだけで使うWordPress
 - `docs/getting-started.ja.md`: 1人向けの手順書
 - 仮公開(`--workers-dev`)は検索に載せない

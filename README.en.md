@@ -68,6 +68,12 @@ After checking, the same tool can take you further: reinstall core, themes and p
 
 After editing a post, export and deploy again to update the public site.
 
+**We do not assume that every intrusion can be prevented.** Sooner or later, holes will be found in WordPress and its plugins. The design assumes something will be broken into:
+
+- **Limit what can be reached**: no program runs on the public side, and only approved people can see the admin screens
+- **A configuration mistake must not leave the door open**: if the Access settings are deleted by accident, the Tunnel still checks and refuses. Host names that Access cannot protect are rejected before anything is created
+- **Be ready to rebuild**: a copy of every published release is kept, and WordPress is reinstalled from official sources
+
 ## What this tool does and does not do
 
 | Command | Reads | Writes | Connects to |
