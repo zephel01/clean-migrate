@@ -8,4 +8,4 @@ Do not attach site files, database dumps, access logs, reports or credentials. P
 
 次のものは脆弱性として扱いません。通常のIssueで知らせてください(再現には、実物ではなく無害な例を使ってください)。
 
-- 改ざんやマルウェアの見逃し、誤検知。限界は [README.ja.md](README.ja.md) の「分かっている限界」にあります
+- 改ざんやマルウェアの見逃し、誤検知。限界は [README](README.md) の「分かっている限界」にあります
