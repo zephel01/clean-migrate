@@ -1,40 +1,155 @@
+<div align="center">
+
 # clean-migrate
 
-Before you move a WordPress site to another server, check locally whether its contents are safe to carry over. [日本語の説明](README.ja.md) is the full document.
+**WordPressサイトを別のサーバーへ移す前に、中身を持っていって大丈夫かを手元で確かめる道具**
 
-1. **Can the data be retrieved?** `scan/fetch.sh` pulls files over SSH and compares every hash with the source.
-2. **Is it contaminated?** `scan` compares core, plugins and themes with official releases, and inspects uploads and the SQL dump.
-3. **Are there signs of intrusion?** `logs` reads access logs and checks whether the files found by `scan` were actually requested, plus likely login break-ins and admin operations.
+[![test](https://github.com/zephel01/clean-migrate/actions/workflows/test.yml/badge.svg)](https://github.com/zephel01/clean-migrate/actions/workflows/test.yml)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-zero-22d3ee)
+![Telemetry](https://img.shields.io/badge/telemetry-none-lightgrey)
+
+日本語 | [English](README.en.md)
+
+</div>
+
+---
+
+| 確かめること | 使うもの | 見るもの |
+|---|---|---|
+| 1. データを拾えるか | `scan/fetch.sh` | SSHで取り出し、移転元と全ファイルのハッシュを突き合わせる |
+| 2. 汚染されていないか | `scan` | 本体・プラグイン・テーマを公式配布物と照合。画像置き場のPHP、DBへの埋め込み、配布停止のプラグインも見る |
+| 3. 不正アクセスの跡がないか | `logs` | アクセスログを読み、2で見つけたファイルが開かれていたか、ログインの突破や見覚えのない操作がないかを見る |
+
+> [!IMPORTANT]
+> **見つからないことは、安全であることの保証ではありません。** 調べられなかったことは、必ず「未検査」として書き出します。侵入経路や情報漏えいの有無は断定しません。
+
+## まず試す
+
+Python 3.10以上だけで動きます。手元に取ったバックアップに対して実行してください。原本は変更せず、PHPも実行しません。
 
 ```bash
+git clone https://github.com/zephel01/clean-migrate && cd clean-migrate
+
+# 汚染を見る(--sql は省略可。省略するとDBは「未検査」になる)
 python3 tool/cleanmig.py scan ./backup/public_html --sql ./backup/db.sql.gz --out ./reports/scan
+
+# 侵入の跡を見る(アクセスログのフォルダ。.gz も可)
 python3 tool/cleanmig.py logs ./backup/logs --scan ./reports/scan/report.json --out ./reports/logs
+
+# 1枚にまとめる
 python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./reports/logs/report.json --out ./reports
 ```
 
-Reports of false positives are welcome. Paste only `share.txt` into an issue: it has counts and categories, without file names, URLs or IP addresses. Do not paste `report.md`.
+感染が疑われるバックアップは、普段使いの端末ではなく、[隔離した環境](docs/migration-guide.ja.md) で調べてください。
 
-The same tool can then rebuild from official sources and publish a static site (`export`, `gate`, `deploy`). That part is optional.
+**誤検知や動かない例を、ぜひ [Issue](https://github.com/zephel01/clean-migrate/issues) で教えてください。** 貼るのは `share.txt` だけで十分です。件数と種類だけの要約で、ファイル名・URL・IPアドレスは入りません。`report.md` には入っているので、貼らないでください。
 
-**"Nothing found" is not proof that a site is safe.** This is not a forensics tool.
+## 続き: 汚染を持ち込まずに出し直す
 
-| Command | Reads | Writes | Connects to |
+調べたあとは、本体・テーマ・プラグインを公式から入れ直し、検査した画像とDBだけを持ち込み、公開側を静的ファイルにするところまで、同じ道具でできます。ここから先は使わなくてもかまいません。
+
+```
+訪問者 ─→ Cloudflare WAF ─→ 静的サイト(Workers または S3 + CloudFront)
+管理者 ─→ Cloudflare Access ─→ Tunnel ─→ WordPress(公開ポートなし)
+```
+
+## このツールがすること・しないこと
+
+| コマンド | 読むもの | 書くもの | 通信先 |
 |---|---|---|---|
-| `scan` | the given folder and SQL dump | report in `--out` | api.wordpress.org, downloads.wordpress.org (version numbers and plugin/theme folder names only); nothing with `--offline` |
-| `logs` | the given access logs and the `scan` report | report in `--out` | nothing |
-| `summary` | both reports | one page in `--out` | nothing |
-| `export` | pages of the given WordPress | an empty `--out` folder | the single `--origin` |
-| `gate` | the folder to publish | report in `--out` | nothing |
-| `deploy` | the folder to publish | release copy in `--work` | dry run: npm. `--apply`: Cloudflare or AWS |
+| `scan` | 指定したフォルダとDBダンプ(`--clamav` を付けると手元のClamAVも読む) | `--out` のレポート、プラグインの入れ直し一覧、テーマの検査票だけ | api.wordpress.org、downloads.wordpress.org(版の番号と、プラグイン・テーマのフォルダ名だけを送る。照合と配布停止の確認に使う)。`--offline` で通信なし |
+| `logs` | 指定したアクセスログと、`scan` の結果 | `--out` のレポートだけ | なし |
+| `summary` | `scan` と `logs` の結果 | `--out` のまとめだけ | なし |
+| `export` | 指定したWordPressのページ | `--out` の空フォルダ | `--origin` に指定した1か所だけ |
+| `gate` | 公開予定のフォルダ | `--out` のレポートだけ | なし |
+| `deploy` | 公開予定のフォルダ | `--work` に版の控え | 予行: npm(cf CLIの取得)。`--apply`: Cloudflare または AWS |
 
-It never executes scanned PHP, never follows symlinks, never modifies the source, and sends no telemetry. `scan` lists every URL it contacted in its report. One file, Python standard library only: [`tool/cleanmig.py`](tool/cleanmig.py).
+- 診断対象のPHPは実行しません。シンボリックリンクはたどりません。
+- 原本を変更・削除しません。出力先が原本の中なら止まります。
+- 独自に作ったプラグインやテーマのフォルダ名も、照合のために問い合わせます。名前を外に出したくない場合は `--offline` を使ってください。
+- `logs` のレポートには、怪しい動きをした接続元と、管理画面を使った接続元のIPアドレスが載ります。URLの `?` 以降は載せません。
+- 利用状況の送信はありません。`deploy` が呼び出すCloudflareのCLIは既定で匿名の利用状況を送るため、止める設定(`DO_NOT_TRACK=1`)を付けて実行します。`scan` は接続したURLをレポートに全件記録します。
+- Python標準ライブラリだけで動き、中身は `tool/cleanmig.py` の1ファイルです。
 
-`deploy` is a dry run until `--apply`, and refuses to publish while `gate` reports a HIGH finding.
+## 使い方
 
-**Known limits:** the strength of this tool is comparison with official releases, not recognizing malicious code. With harmless home-made markers, an earlier version flagged only 4/14; after the design was changed in response, it flags 14/14 when the surrounding code could be verified, but only 6/14 when the theme was a custom one. Real malware has not been tested. For custom themes it also writes a review sheet listing every call that is not on an allowlist of display functions; on markers it had never seen, 7/12 were listed. Paid or custom code is always reported as unverifiable: reinstall it from the original source instead of carrying it over, even if nothing is found.
+Cloudflareへの公開にはNode.js、AWSへの公開にはAWS CLIも使います。
 
-Access logs are short-lived and can be erased, and a successful login is inferred from the response code, so "nothing found" there proves little.
+取り出しと検査は、隔離した環境で行う `scan/` の一式(取り出しスクリプトとコンテナ)を使うのが安全です。
 
-**Status:** log analysis has been checked against logs from a real WordPress 7.2 on Apache and one million synthetic lines, not against logs from a shared host. Scanning, WordPress behind Access and Tunnel, static export, Cloudflare deployment, and the WAF custom rules and rate limit (Free plan) have been run on real systems with a test site. The managed WAF ruleset (Pro and above) and the AWS target have only been validated, not deployed.
+```bash
+# 1. 診断(サーバー上ではなく、手元に取ったコピーに対して)
+python3 tool/cleanmig.py scan ./original/public_html --sql ./original/db.sql.gz --out ./reports/scan
 
-License: MIT
+# 2. 再構築したWordPressを静的ファイルにする
+python3 tool/cleanmig.py export --origin http://127.0.0.1:8080 --host cms.example.com \
+  --public https://www.example.com --out ./dist
+
+# 3. 公開前の検査
+python3 tool/cleanmig.py gate ./dist --own-host www.example.com --forbid cms.example.com --out ./reports/gate
+
+# 4. 公開。--apply を付けるまでは予行
+python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
+  --domain www.example.com --forbid cms.example.com --work ./work \
+  --account-id <CloudflareのアカウントID>
+```
+
+`gate` でHIGHが残っていると `deploy` は公開しません。心当たりのある外部スクリプトは `--allow-host` で1つずつ許可します。
+
+`scan` / `logs` / `gate` の終了コード: 0=検出なし、1=HIGHかMEDIUMあり、2=検出なしだが未検査あり。
+
+詳しい手順は [移行手順書](docs/migration-guide.ja.md) にあります。
+
+## フォルダ
+
+| 場所 | 内容 |
+|---|---|
+| `tool/` | 本体 `cleanmig.py` と自動テスト |
+| `scan/` | 取り出しスクリプトと、隔離した検査用コンテナ |
+| `cms/` | Accessの奥で動かす管理用WordPress |
+| `infra/cloudflare/` | WAF、Access、TunnelのTerraform |
+| `infra/aws/` | 非公開S3とCloudFrontのCloudFormation |
+| `docs/` | 移行手順書 |
+
+## 確認の状況
+
+| 部分 | 状態 |
+|---|---|
+| 診断、静的化、公開前検査 | 擬似環境で確認 |
+| アクセスログの調査 | WordPress 7.2とApacheで実際に作ったログ、擬似ログ100万行で確認。**レンタルサーバーの実物のログでは未確認** |
+| 隔離コンテナでの検査 | 実機(Ubuntu)で確認 |
+| Cloudflareへの公開、Access、Tunnelの奥のWordPress | 実環境で確認 |
+| WAFのカスタムルールとレート制限 | 実環境(Freeプラン)で確認 |
+| WAFのマネージドルール(Pro以上)、AWSへの公開 | **設定の検証だけ。実環境では未確認** |
+
+## 分かっている限界
+
+- **このツールの強みは公式配布物との照合で、コードの見分けではありません。** 自作の無害な目印で測った結果は次のとおりです。
+
+  | 条件 | 検出 |
+  |---|---|
+  | 公式と照合できるテーマ・本体・uploadsに置いた目印 | 14 / 14 |
+  | 同じ目印のうちテーマ内のものを、照合できない独自テーマに置いた場合(自動判定) | 6 / 14 |
+  | 独自テーマの検査票に載るか。初めて見る目印(許可リスト方式の時点) | 7 / 12 |
+
+  この目印は、照合を強化する前の版では4 / 14でした。結果を見てから設計を変えたので、14 / 14は初見の成績ではありません。
+  実際のマルウェアでの検出率は測っていません。
+- **照合できないコードは、検出がなくても持ち込まないでください。** 有償・独自のプラグインやテーマは「照合できないコード」として必ず表示します。開発元の原本から入れ直してください。テーマを使い続ける場合は、検査票の全行を人が読んでください。検査票にも漏れはあります。
+- アクセスログの調査には、次の限界があります。
+  - ログは保存期間が短く、設定しないと残らないサーバーもあります。侵入した人が消していることもあります。
+  - 送信の中身は残らないため、ログインの成功は応答の番号からの推定です。二段階認証やログイン画面を変えるプラグインがあると、外れることがあります。
+  - 連打は接続元ごとに数えます。多数のIPに分けた攻撃や、盗んだパスワードでの1回のログインは、連打としては見つかりません。管理画面を使った接続元の一覧を、本人に確かめてください。
+  - CDNやプロキシのIPだけが残っているログでは、接続元の判定は当てになりません(その場合はレポートに書きます)。
+  - 読めるのは、ApacheとNginxで一般的な形式(common / combined、先頭にホスト名が付く形)です。
+- ランサムウェアの痕跡(暗号化されたように見えるファイル、脅迫文)は、人工のファイルでだけ確認しています。
+- `scan/` のコンテナは、Ubuntu 26.04とDockerで動作を確認しています。ほかの環境では未確認です。
+- 正常なWordPress 7.2(日本語版)に人気プラグイン10個とテーマを加えた22,000以上のファイルで、HIGHとMEDIUMの誤検知は0件でした。
+- 画像ファイルそのものを悪用する攻撃は検査しません。
+- 静的化すると、検索・コメント・会員機能・カートは動きません。フォームは別の受け口が必要です。
+- DBダンプはMySQL / MariaDB形式だけに対応し、全体をメモリに読みます。
+
+## ライセンス
+
+MIT
