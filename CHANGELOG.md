@@ -20,6 +20,8 @@
 - Accessで守るホスト名が二重のサブドメインのときは、`terraform plan` で止める
 - `cms/local.yaml`: 自分のPCだけで使うWordPress
 - `docs/getting-started.ja.md`: 1人向けの手順書
+- `docs/commands.ja.md`: MacとWindowsの、そのまま貼れるコマンド集
+- `docs/images/work-1〜5.ja.png`: 抜くところから、仮公開、DNSの切り替え、WAFまでの作業を描いた図
 - `docs/dns-and-certificates.ja.md`: 自分のPCで書く場合のDNSの完成形、WAF、会社ごとの証明書の注意
 - `docs/service-inventory.ja.md`: お名前.comとConoHaの契約の棚卸し表と、ドメインを移管する順番
 - 仮公開(`--workers-dev`)は検索に載せない

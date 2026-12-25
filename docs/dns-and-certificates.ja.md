@@ -26,9 +26,20 @@
 割り当てた名前と1文字でも違うと、サイトには届きません。もう一方は転送します。
 
 1. 上の表の2行目(`@` のAレコード、`192.0.2.0`、オレンジ)を作る
-2. ダッシュボードの「ルール」→ リダイレクトルールで、`example.com` から `https://www.example.com` への301を作る(「Redirect from root to www」のひな形がある)
+2. ダッシュボードの「Rules」→「Overview」→「Create rule」→「Redirect Rule」で、ひな形「Redirect from root to WWW」を選び、次のように直す
 
-- [ ] `https://example.com/` を開くと、`https://www.example.com/` になる
+| 項目 | 値 |
+|---|---|
+| Request URL | `http*://example.com/*` |
+| Target URL | `https://www.example.com/${2}` |
+| Status code | 301 |
+| Preserve query string | 有効 |
+
+ひな形のままだと、`https://` で来た人しか転送されません。`http*` にしたときは、`${1}` ではなく `${2}` です。
+
+- [ ] `http://example.com/` と `https://example.com/` のどちらを開いても、`https://www.example.com/` になる
+
+![転送とWAFの作業](images/work-5.ja.png)
 
 ## 2. WAF
 
@@ -104,6 +115,7 @@ Webを切り替えたあとは、新しいサイトの証明書をCloudflareが�
 ## 出典(2026-12-25確認)
 
 - Workers カスタムドメイン: https://developers.cloudflare.com/workers/configuration/routing/custom-domains/
+- 転送のルール: https://developers.cloudflare.com/rules/url-forwarding/examples/redirect-root-to-www/
 - Pages カスタムドメイン: https://developers.cloudflare.com/pages/configuration/custom-domains/
 - WAF カスタムルール: https://developers.cloudflare.com/waf/custom-rules/
 - カスタム証明書: https://developers.cloudflare.com/ssl/edge-certificates/custom-certificates/
