@@ -86,6 +86,8 @@ After editing a post, export and deploy again to update the public site.
 | `dns` | Publicly visible DNS of the given domain (and, with `--zone-file`, a file exported from Cloudflare) | In `--out`: the report and a copy of the current DNS | cloudflare-dns.com, sending only the names to look up. With `--ct`, also crt.sh, sending the domain name |
 | `cert` | Certificates of the given hosts and the response headers of their top page | Report in `--out` | Only the given hosts |
 | `check` / `share` | Same as `scan` and `logs`; `share` reads only `report.json` | Only inside `--out` | Same as `scan`; `share` never connects |
+| `carry` | The given folder and DB dump | Importable posts, selected media and a breakdown in `--out` | api.wordpress.org (plugin availability). None with `--offline` |
+| `preview` | Same as `carry` | `--out`, plus a local Docker WordPress bound to 127.0.0.1 | Same as `carry`, plus Docker Hub and WordPress.org. Cloudflare only with `--apply` |
 | `export` | Pages of the given WordPress | An empty `--out` folder | Only the single `--origin` |
 | `gate` | The folder to publish | Report in `--out` | Nothing |
 | `deploy` | The folder to publish | A copy of the release in `--work` | Dry run: npm, to get the cf CLI. `--apply`: Cloudflare or AWS |
@@ -96,6 +98,17 @@ After editing a post, export and deploy again to update the public site.
 - The `logs` report contains the IP addresses of suspicious clients and of clients that used the admin screens. It never includes the part of a URL after `?`.
 - It sends no telemetry. The Cloudflare CLI called by `deploy` sends anonymous usage data by default, so it is run with that turned off (`DO_NOT_TRACK=1`). `scan` lists every URL it contacted in its report.
 - It uses only the Python standard library, in one file: [`tool/cleanmig.py`](tool/cleanmig.py).
+
+## In a hurry: from a copy to a temporary site in one command
+
+Instead of asking you to judge what is suspicious, this carries over only what is on an allow list: posts, pages, categories, menus, approved comments, and media whose contents match their type. No PHP, settings, accounts or plugins are carried over.
+
+```bash
+python3 tool/cleanmig.py preview ./backup/public_html --sql ./backup/db.sql.gz \
+  --name my-site --subdomain <your workers.dev subdomain> --out ./work/preview
+```
+
+It builds a new WordPress in local Docker, exports static files and runs the pre-publish checks. **Nothing leaves your machine until you add `--apply`.** A `workers.dev` address can be opened by anyone who knows it. Not suited to shops, membership or booking sites; custom themes are replaced by a default theme. This is not an intrusion check: keep the original copy and logs, and run `check` on them later.
 
 ## Usage
 

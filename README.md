@@ -81,6 +81,8 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 | `dns` | 指定したドメインの、外から見えるDNS(`--zone-file` を付けると、Cloudflareから書き出したファイルも) | `--out` のレポートと、今のDNSの控え | cloudflare-dns.com(調べる名前だけを送る)。`--ct` を付けるとcrt.sh(ドメイン名を送る) |
 | `cert` | 指定したホストの証明書と、トップページの応答の見出し | `--out` のレポートだけ | 指定したホストだけ |
 | `check` / `share` | 上の `scan` と `logs` と同じ。`share` は `report.json` だけ | `--out` の中だけ | `scan` と同じ。`share` は接続しない |
+| `carry` | 指定したフォルダとDBダンプ | `--out` に、取り込み用の記事、選んだ画像、内訳 | api.wordpress.org(プラグインの配布状況の確認)。`--offline` で通信なし |
+| `preview` | `carry` と同じ | `--out` と、手元のDocker(127.0.0.1だけで開くWordPress) | `carry` に加えて、Docker Hub、WordPress.org。`--apply` を付けたときだけCloudflare |
 | `export` | 指定したWordPressのページ | `--out` の空フォルダ | `--origin` に指定した1か所だけ |
 | `gate` | 公開予定のフォルダ | `--out` のレポートだけ | なし |
 | `deploy` | 公開予定のフォルダ | `--work` に版の控え | 予行: npm(cf CLIの取得)。`--apply`: Cloudflare または AWS |
@@ -91,6 +93,28 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 - `logs` のレポートには、怪しい動きをした接続元と、管理画面を使った接続元のIPアドレスが載ります。URLの `?` 以降は載せません。
 - 利用状況の送信はありません。`deploy` が呼び出すCloudflareのCLIは既定で匿名の利用状況を送るため、止める設定(`DO_NOT_TRACK=1`)を付けて実行します。`scan` は接続したURLをレポートに全件記録します。
 - Python標準ライブラリだけで動き、中身は `tool/cleanmig.py` の1ファイルです。
+
+## 急いで移すとき: 暫定の公開まで1回で
+
+侵入されたかを調べる前に、まず安全な場所へ移したい人向けです。**怪しいかどうかを1つずつ判断する代わりに、持っていってよいものだけを機械が選びます。**
+
+```bash
+python3 tool/cleanmig.py preview ./backup/public_html --sql ./backup/db.sql.gz \
+  --name my-site --subdomain <workers.dev の前に付く名前> --out ./work/preview
+```
+
+| 持っていく | 新しく入れ直す | 置いていく |
+|---|---|---|
+| 記事、固定ページ、カテゴリー、メニュー、承認済みコメント、中身を確かめた画像と文書 | WordPress本体、テーマ(公式にあるものだけ) | PHP、設定ファイル、管理者、パスワード、プラグインとその設定、画像に見せかけたファイル |
+
+- 本文の中のスクリプト、知らない外部ページの埋め込み、見えないリンク、フォームは取り除きます。スパムらしい言葉と外部リンクが両方ある記事は、消さずに下書きにします。内訳は `carry/carry.md` に全部残ります
+- 手元のDockerにWordPressを作り、静的ファイルにして、公開前の検査までします。**`--apply` を付けるまで、外には出しません**
+- `workers.dev` の住所は、知っていれば誰でも開けます。検索には載せない設定を付けます
+- 必要なもの: Python 3.10以上、Docker、Node.js(公開するとき)。Cloudflareには、先に `npx cf@1.4.0 auth login` で入っておきます
+
+**向かないサイト**: ネットショップ、会員サイト、予約サイト。注文や会員のデータは移しません。独自のテーマは入らないので、標準のテーマで表示されます。
+
+**これは侵入の検査ではありません。** 元のコピーとアクセスログは消さずに残し、落ち着いてから `check` で調べてください。WordPressを別の場所に作る人は、`carry` だけを使い、できた `wordpress.xml` を取り込み、`uploads/` を `wp-content/uploads/` に置けます。
 
 ## 使い方
 
