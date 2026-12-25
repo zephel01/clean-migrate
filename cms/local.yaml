@@ -1,0 +1,63 @@
+# 自分のPCだけで使うWordPress。Cloudflareの設定も、管理用のドメインも要らない。
+#   準備:       python3 -c "import secrets; print('DB_PASSWORD=' + secrets.token_hex(16))" > cms/local.env
+#   起動:       docker compose --env-file cms/local.env -f cms/local.yaml up -d
+#   開く:       http://localhost:8080/
+#   WP-CLI:     docker compose --env-file cms/local.env -f cms/local.yaml run --rm cli wp plugin list
+#   止める:     docker compose --env-file cms/local.env -f cms/local.yaml stop
+# 外からは開けない(127.0.0.1だけで待ち受ける)。複数人で書くときは compose.yaml とAccess、Tunnelを使う。
+name: clean-migrate-local
+x-wp-env: &wp-env
+  WORDPRESS_DB_HOST: db
+  WORDPRESS_DB_NAME: wordpress
+  WORDPRESS_DB_USER: wordpress
+  WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
+  WORDPRESS_TABLE_PREFIX: ${TABLE_PREFIX:-wp_}
+  WORDPRESS_CONFIG_EXTRA: |
+    define('WP_HOME', 'http://localhost:${PORT:-8080}');
+    define('WP_SITEURL', 'http://localhost:${PORT:-8080}');
+    define('DISALLOW_FILE_EDIT', true);
+    define('DISABLE_WP_CRON', true);
+x-cli: &cli
+  image: ${WPCLI_IMAGE:-wordpress:cli-3.0.1-php8.4}
+  user: "33:33" # wordpressイメージのwww-dataと同じ番号
+  environment:
+    <<: *wp-env
+    HOME: /tmp
+  volumes: ["wp:/var/www/html"]
+  networks: [internal, egress]
+services:
+  db:
+    image: ${MARIADB_IMAGE:-mariadb:11.8.10}
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_RANDOM_ROOT_PASSWORD: "1"
+    volumes: ["db:/var/lib/mysql"]
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 24
+  wordpress:
+    image: ${WORDPRESS_IMAGE:-wordpress:7.2.0-php8.4-apache}
+    depends_on: { db: { condition: service_healthy } }
+    environment: *wp-env
+    volumes: ["wp:/var/www/html"]
+    ports: ["127.0.0.1:${PORT:-8080}:80"]
+    networks: [internal, egress]
+  # 予約投稿など。起動している間だけ、5分ごとに動く
+  cron:
+    <<: *cli
+    init: true
+    depends_on: [wordpress]
+    command: ["sh", "-c", "while :; do wp core is-installed 2>/dev/null && wp cron event run --due-now; sleep 300; done"]
+  cli:
+    <<: *cli
+    profiles: [tools]
+networks:
+  internal: { internal: true }
+  egress: {}
+volumes:
+  db: {}
+  wp: {}

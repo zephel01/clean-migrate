@@ -17,7 +17,7 @@ variable "public_hostnames" {
 
 variable "cms_hostname" {
   type        = string
-  description = "管理画面のホスト名。公開ホスト名とは別にする"
+  description = "管理画面のホスト名。公開ホスト名とは別にし、cms.example.com のように1段にする(二重は無料の証明書では開けない)"
   validation {
     condition     = !contains(var.public_hostnames, var.cms_hostname)
     error_message = "cms_hostname は公開ホスト名と別にしてください。"

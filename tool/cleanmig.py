@@ -5,6 +5,7 @@
   logs    アクセスログを読み、侵入の跡と、scan で見つけたファイルが使われた形跡を探す
   summary scan と logs の結果を1枚にまとめる
   export  手元の隔離環境で再構築したWordPressを静的ファイルへ書き出す
+  dns     今のDNSを調べ、Cloudflareへ切り替える前に、メールが止まる形や写し漏れを知らせる
   gate    公開するフォルダを検査し、問題があれば止める
   deploy  gate を通ったものだけを Cloudflare / AWS へ公開する(既定は予行)
 
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1559,6 +1561,258 @@ def cmd_summary(a):
     return 1 if any("疑い" in r[2] or "確認が必要" in r[2] or "食い違い" in r[2] for r in rows) else 2
 
 
+# ---------------------------------------------------------------- DNS
+
+DOH = "https://cloudflare-dns.com/dns-query"
+RR = {"A": 1, "NS": 2, "CNAME": 5, "MX": 15, "TXT": 16, "AAAA": 28, "SRV": 33, "DS": 43, "CAA": 257}
+RR_NAME = {v: k for k, v in RR.items()}
+SUBS = ("www mail smtp pop pop3 imap ftp webmail autodiscover autoconfig m sp blog shop store api app dev stg staging test demo admin cms "
+        "cdn img static files docs support help news recruit lp mta-sts ns1 ns2 vpn remote").split()
+MAIL_SUBS = {"mail", "smtp", "pop", "pop3", "imap", "webmail", "autodiscover", "autoconfig"}
+TXT_SUBS = ("_dmarc", "_mta-sts", "_smtp._tls", "default._bimi", "_domainkey")
+SRV_SUBS = ("_autodiscover._tcp", "_submission._tcp", "_submissions._tcp", "_imaps._tcp", "_sip._tls", "_sipfederationtls._tcp")
+DKIM = "default cf2024-1 google selector1 selector2 s1 s2 k1 k2 k3 mail dkim key1 key2 smtp".split()
+
+
+def rr_value(kind, data):
+    """比べられる形にそろえる。"""
+    data = data.strip()
+    if kind == "TXT":
+        parts = re.findall(r'"((?:[^"\\]|\\.)*)"', data)
+        return re.sub(r"\\(.)", r"\1", "".join(parts)) if parts else data
+    if kind in ("MX", "SRV"):
+        f = data.lower().split()
+        return " ".join(f[:-1] + [f[-1].rstrip(".") or "."]) if f else data
+    if kind == "CAA":
+        return data.replace('"', "").lower()
+    return data.lower().rstrip(".")
+
+
+def doh(name, kind):
+    """1つの名前を引き、[(種類, 値, TTL)] を返す。CNAMEの先の値は含めない。"""
+    url = DOH + "?" + urllib.parse.urlencode({"name": name, "type": kind})
+    req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read(1 << 20))
+    if d.get("Status") not in (0, 3):
+        raise OSError("DNSの応答コード %s" % d.get("Status"))
+    return [(RR_NAME[a["type"]], rr_value(RR_NAME[a["type"]], a["data"]), a.get("TTL", 0)) for a in d.get("Answer", [])
+            if a.get("type") in RR_NAME and a["name"].rstrip(".").lower() == name.lower() and RR_NAME[a["type"]] in (kind, "CNAME")]
+
+
+def parse_zone(text, domain):
+    """Cloudflareの画面で書き出したBIND形式のファイルを読む。{(名前, 種類): {値: プロキシか}}"""
+    out, origin, last = {}, domain, domain
+    for raw in text.splitlines():
+        quoted, line, tags = False, "", ""
+        for i, ch in enumerate(raw):
+            if ch == '"' and raw[i - 1:i] != "\\":
+                quoted = not quoted
+            if ch == ";" and not quoted:
+                tags = raw[i:]
+                break
+            line += ch
+        if not line.strip():
+            continue
+        if line.startswith("$"):
+            f = line.split()
+            if f[0].upper() == "$ORIGIN" and len(f) > 1:
+                origin = f[1].rstrip(".").lower()
+            continue
+        f = line.split(None, 1) if not line[0].isspace() else [None, line.strip()]
+        if len(f) < 2:
+            continue
+        name = last if f[0] is None else origin if f[0] == "@" else f[0].rstrip(".").lower() if f[0].endswith(".") else (f[0] + "." + origin).lower()
+        last = name
+        m = re.match(r"(?:(?:\d+[smhdw]?|IN)\s+)*([A-Z]+)\s+(.*)$", f[1], re.I)
+        if m and m.group(1).upper() in RR:
+            kind = m.group(1).upper()
+            out.setdefault((name, kind), {})[rr_value(kind, m.group(2))] = "cf-proxied:true" in tags
+    return out
+
+
+def ct_names(domain):
+    """証明書の公開記録(crt.sh)から、過去に証明書が出た名前を集める。"""
+    url = "https://crt.sh/?" + urllib.parse.urlencode({"q": "%." + domain, "output": "json"})
+    for last in (False, True):  # 混んでいてエラーになることが多いので、1回だけやり直す
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": UA}), timeout=45) as r:
+                rows = json.loads(r.read(40 << 20))
+            break
+        except (OSError, ValueError):
+            if last:
+                raise
+            time.sleep(5)
+    found = set()
+    for row in rows:
+        for n in str(row.get("name_value", "")).lower().split("\n"):
+            n = n.strip().rstrip(".").removeprefix("*.")
+            if n.endswith("." + domain) and re.fullmatch(r"[a-z0-9_.-]{1,253}", n):
+                found.add(n)
+    return sorted(found, key=lambda n: (n.count("."), n))
+
+
+def cmd_dns(a):
+    try:
+        domain = a.domain.strip().rstrip(".").lower().encode("idna").decode()
+    except UnicodeError:
+        domain = ""
+    if not HOSTNAME.match(domain):
+        raise SystemExit("ドメインは example.com の形で指定してください: %s" % a.domain)
+    out = safe_out(a.out)
+    zone = None
+    if a.zone_file:
+        try:
+            zone = parse_zone(Path(a.zone_file).read_text("utf-8-sig"), domain)
+        except (OSError, UnicodeDecodeError) as e:
+            raise SystemExit("ゾーンファイルを読めません: %s (%s)" % (a.zone_file, e))
+        if not any(n == domain or n.endswith("." + domain) for n, _ in zone):
+            raise SystemExit("%s のレコードが見つかりません。Cloudflareの「インポートとエクスポート」で書き出したファイルか確かめてください" % domain)
+    rep = Report("DNS切り替え前 確認レポート", domain)
+    now, ttls, asked, failed = {}, {}, 0, []
+
+    def ask(name, kind):
+        nonlocal asked
+        asked += 1
+        try:
+            got = doh(name, kind)
+        except (OSError, ValueError, KeyError) as e:
+            failed.append("%s %s" % (name, kind))
+            if len(failed) >= 5 and not now:
+                raise SystemExit("DNSを引けません。インターネットへの接続を確かめてください(%s)" % e)
+            return []
+        for k, v, ttl in got:
+            now.setdefault((name, k), {})[v] = False
+            ttls[(name, k)] = ttl
+        return [v for k, v, _ in got if k == kind]
+
+    ns = ask(domain, "NS")
+    if not ns:
+        raise SystemExit("%s のネームサーバーが見つかりません。www などを付けず、ドメイン本体を指定してください" % domain)
+    for k in ("A", "AAAA", "MX", "TXT", "CAA", "DS"):
+        ask(domain, k)
+    junk = "cleanmig-%s.%s" % (hashlib.sha1(domain.encode()).hexdigest()[:10], domain)
+    wild = {}
+    for k in ("A", "AAAA", "TXT"):
+        ask(junk, k)
+    for key in [k for k in now if k[0] == junk]:
+        wild[key[1]] = now.pop(key)
+        ttls.pop(key, None)
+    names = [(s + "." + domain, k) for s in SUBS for k in ("A", "AAAA")]
+    names += [(s + "." + domain, "TXT") for s in TXT_SUBS] + [(s + "." + domain, "SRV") for s in SRV_SUBS]
+    sel = [s for s in dict.fromkeys(DKIM + a.selector) if re.fullmatch(r"[A-Za-z0-9._-]{1,60}", s)]
+    names += [(s + "._domainkey." + domain, "TXT") for s in sel]
+    names += [(n.strip(".").lower() + "." + domain, k) for n in a.name if re.fullmatch(r"[\w.-]{1,120}", n) for k in ("A", "AAAA", "TXT")]
+    if a.ct:
+        try:
+            old = ct_names(domain)
+            rep.contacted.append("https://crt.sh/ (%s の証明書の公開記録)" % domain)
+            rep.fact("証明書の記録にあった名前", "%d件" % len(old))
+            if len(old) > 300:
+                rep.gap("証明書の記録にある名前が多いため、先頭の300件だけを調べた(全%d件)" % len(old))
+            names += [(n, k) for n in old[:300] for k in ("A", "AAAA")]
+        except (OSError, ValueError, AttributeError) as e:
+            rep.gap("証明書の公開記録を読めなかった(混んでいることが多い。時間をおいて試す): %s" % e)
+    else:
+        rep.gap("証明書の公開記録からは名前を探していない(--ct)")
+    if zone:
+        names += [(n, "A" if k == "CNAME" else k) for n, k in zone if (n == domain or n.endswith("." + domain)) and k not in ("NS", "DS") and "*" not in n]
+    mx = [v.split()[-1] for v in now.get((domain, "MX"), {})]
+    names += [(h, k) for h in mx if h.endswith("." + domain) for k in ("A", "AAAA")]
+    for n, k in dict.fromkeys(names):
+        if (n, k) not in now:
+            ask(n, k)
+    # 見つかった名前の下に www があるか(www.shop.example.com など、二重のサブドメイン)
+    for n in sorted({n for n, k in now if k in ("A", "AAAA", "CNAME") and n.endswith("." + domain) and not n.startswith("www.")}):
+        if ("www." + n, "A") not in now:
+            ask("www." + n, "A")
+    for key in list(now):  # 何でも受けるレコードの分は、個別のレコードとして数えない
+        if key[0] != domain and key[1] in wild and now[key] == wild[key[1]]:
+            now.pop(key)
+    rep.contacted.insert(0, "%s (%s に関する名前を %d回 問い合わせ)" % (DOH, domain, asked))
+    ips = lambda n: set(now.get((n, "A"), {})) | set(now.get((n, "AAAA"), {}))
+    on_cf = all(x.endswith(".ns.cloudflare.com") for x in ns)
+    rep.fact("ネームサーバー", ", ".join(ns))
+    rep.fact("見つかったレコード", "%d件" % sum(len(v) for (n, k), v in now.items()))
+    rep.fact("メールの届け先(MX)", ", ".join(sorted(now.get((domain, "MX"), {}))) or "なし")
+
+    if (domain, "DS") in now:
+        rep.add("INFO" if on_cf else "HIGH", "DNSSEC", domain, "有効になっている" if on_cf else
+                "有効なままネームサーバーを変えると、サイトもメールもつながらなくなる。先に今の管理会社で無効にする", "")
+    if on_cf:
+        rep.add("INFO", "ネームサーバー", domain, "すでにCloudflareを使っている")
+    mail_hosts = {h for h in mx if h == domain or h.endswith("." + domain)}
+    if domain in mx:
+        rep.add("HIGH", "メールの届け先", domain, "MXがドメイン自身を指している。Webの向き先を変えると、メールも止まる。先に mail などの名前を作り、MXをそこへ向ける",
+                "今のIP " + ", ".join(sorted(ips(domain))))
+    for h in sorted(mail_hosts - {domain}):
+        if (h, "CNAME") in now:
+            to = next(iter(now[(h, "CNAME")]))
+            rep.add("HIGH" if to == domain else "MEDIUM", "メールの届け先", h, "MXの先が別名(CNAME)になっている" + ("。Webの向き先と一緒に変わり、メールが止まる" if to == domain else ""), to)
+        elif ips(h) & ips(domain):
+            rep.add("INFO", "メールの届け先", h, "Webと同じサーバー。Webを移しても、このレコードは今のIPのまま残す。旧サーバーを解約するとメールも止まる", ", ".join(sorted(ips(h))))
+    for v in now.get((domain, "TXT"), {}):
+        if v.lower().startswith("v=spf1") and re.search(r"(?:^|\s)[+?~]?(?:a|mx)(?=\s|$|/)", v, re.I):
+            rep.add("MEDIUM", "SPF", domain, "送信元を「a」や「mx」で許可している。Webの向き先を変えると中身が変わり、メールが迷惑メール扱いになることがある", v)
+    if mx and not any(v.lower().startswith("v=spf1") for v in now.get((domain, "TXT"), {})):
+        rep.add("INFO", "SPF", domain, "見つからない(もともと設定していないこともある)")
+    if mx and not any("._domainkey." in n for n, _ in now):
+        rep.gap("DKIMのレコードが見つからない。名前はメール会社ごとに違うため、設定しているなら --selector で指定する")
+    if wild:
+        rep.add("MEDIUM", "何でも受けるレコード", "*." + domain, "登録のない名前にも応答する設定。必要かどうかを決める", "; ".join("%s %s" % (k, ", ".join(v)) for k, v in wild.items()))
+    proxied = {n for (n, k), vals in (zone or {}).items() if any(vals.values())}
+    webs = {n for n, k in list(now) + list(zone or {}) if k in ("A", "AAAA", "CNAME") and n.endswith("." + domain) and "_" not in n and n not in mail_hosts}
+    for n in sorted(n for n in webs if n[:-len(domain) - 1].count(".") >= 1):
+        rep.add("HIGH" if n in proxied else "MEDIUM", "二重のサブドメイン", n,
+                ("プロキシ(オレンジの雲)になっている。" if n in proxied else "") + "Cloudflareの無料の証明書は1段目までなので、プロキシやAccess、Tunnelを通すとhttpsで開けない。まだ使う名前かを確かめ、不要なら写さない。使うなら1段の名前に変えるか、「DNSのみ」のままにする")
+    if (domain, "CAA") in now:
+        rep.add("INFO", "CAA", domain, "証明書の発行元を制限している。新しい公開先の発行元が含まれるか確かめる", ", ".join(now[(domain, "CAA")]))
+    slow = sorted("%s %s=%d秒" % (n, k, t) for (n, k), t in ttls.items() if (n, k) in now and k in ("A", "AAAA", "CNAME", "MX") and t > 3600)
+    if slow:
+        rep.add("INFO", "TTL", domain, "長いTTL。切り替えの前日までに300秒へ下げると、戻すときに早い", ", ".join(slow[:5]))
+
+    if zone is None:
+        rep.gap("新しいDNSとの突き合わせをしていない(--zone-file)")
+    elif not on_cf:
+        kinds = lambda n, k: k in ("MX", "SRV") or k == "TXT" and (n == domain or "_domainkey" in n or n.startswith("_")) or n in mail_hosts or n.split(".")[0] in MAIL_SUBS
+        same = 0
+        for (n, k), vals in sorted(now.items()):
+            if k in ("NS", "DS") and n == domain:
+                continue
+            new = zone.get((n, k), {})
+            for v in vals:
+                if v in new:
+                    same += 1
+                    continue
+                rep.add("HIGH" if kinds(n, k) else "MEDIUM", "写し漏れ", "%s %s" % (n, k),
+                        "今あるレコードが、新しいDNSにない" + ("、または値が違う" if new else ""), "今: %s%s" % (v, " / 新: " + ", ".join(new) if new else ""))
+        for (n, k), vals in sorted(zone.items()):
+            if any(vals.values()) and (n in mail_hosts or n != domain and n.split(".")[0] in MAIL_SUBS | {"ftp"}):
+                rep.add("HIGH" if n in mail_hosts else "MEDIUM", "プロキシ", n, "メールやFTPの名前がプロキシ(オレンジの雲)になっている。「DNSのみ」に変える")
+            elif any(vals.values()) and n in (domain, "www." + domain):
+                rep.add("INFO", "プロキシ", n, "Webがプロキシを通る。ネームサーバーを変えるだけの段階では「DNSのみ」にしておくと、原因を切り分けやすい")
+        extra = sorted("%s %s" % (n, k) for (n, k), vals in zone.items() if k != "NS" and (n, k) not in now and "*" not in n)
+        if extra:
+            rep.add("INFO", "新しいDNSだけにある", ", ".join(extra[:10]) + (" ほか%d件" % (len(extra) - 10) if len(extra) > 10 else ""), "今のDNSでは見つからない。意図して足したものか確かめる")
+        rep.fact("新しいDNSとの突き合わせ", "一致 %d件 / 新しいDNSの登録 %d件" % (same, sum(len(v) for v in zone.values())))
+    else:
+        rep.gap("すでにCloudflareのDNSが使われているため、突き合わせは切り替え前の確認にならない")
+    if failed:
+        rep.gap("引けなかった名前: %d件(%s)" % (len(failed), ", ".join(failed[:5])))
+    rep.gap("名前を知らないレコードは見つけられない。今の管理会社の画面にあるレコード一覧と、1行ずつ見比べる")
+    rep.notes = ["外から見えるDNSだけを調べている。設定は何も変えていない",
+                 "メールソフトに登録したサーバー名(mail.example.com など)がこのドメインの名前なら、その名前も残す必要がある"]
+    code = finish(rep, out)
+    order = lambda kv: (kv[0][0] != domain, kv[0][0], kv[0][1])
+    lines = ["; %s の切り替え前のDNS(%s に外から見えたもの)。戻すときの控え" % (domain, dt.datetime.now().astimezone().isoformat(timespec="minutes"))]
+    for (n, k), vals in sorted(now.items(), key=order):
+        for v in sorted(vals):
+            lines.append("%s.\t%d\tIN\t%s\t%s" % (n, ttls.get((n, k), 0), k, json.dumps(v, ensure_ascii=False) if k == "TXT" else v))
+    (out / "dns-before.txt").write_text("\n".join(lines) + "\n", "utf-8")
+    print("今のDNSの控え: %s" % (out / "dns-before.txt"))
+    return code
+
+
 # ---------------------------------------------------------------- HTML helpers
 
 class Links(HTMLParser):
@@ -1906,7 +2160,8 @@ def cmd_deploy(a):
     site = release / "site"
     shutil.copytree(root, site)
     if a.target == "cloudflare" and not (site / "_headers").exists():
-        (site / "_headers").write_text(HEADERS, "utf-8")
+        # 仮公開(workers.dev)は検索に載せない
+        (site / "_headers").write_text(HEADERS + ("  X-Robots-Tag: noindex\n" if a.workers_dev else ""), "utf-8")
     where = ", ".join(a.domain) or "workers.dev"
     if a.apply and a.account_id:
         print("公開先アカウント: " + a.account_id)
@@ -1986,6 +2241,14 @@ def main(argv=None):
     e.add_argument("--path", action="append", default=[], help="リンクされていないページを追加")
     e.add_argument("--max-pages", type=int, default=20000)
     e.set_defaults(fn=cmd_export)
+    n = sub.add_parser("dns", help="DNSを切り替える前の確認(読み取り専用)")
+    n.add_argument("domain", help="ドメイン本体 例 example.com")
+    n.add_argument("--zone-file", metavar="FILE", help="Cloudflareの「インポートとエクスポート」で書き出したファイル。写し漏れを調べる")
+    n.add_argument("--selector", action="append", default=[], help="DKIMのセレクタ名(メール会社の設定画面にある)")
+    n.add_argument("--name", action="append", default=[], help="ほかに調べるサブドメイン 例 --name shop --name a.b")
+    n.add_argument("--ct", action="store_true", help="証明書の公開記録(crt.sh)から、使われていた名前も探す")
+    n.add_argument("--out", required=True)
+    n.set_defaults(fn=cmd_dns)
     for name, fn, hlp in (("gate", cmd_gate, "公開フォルダを検査"), ("deploy", cmd_deploy, "検査に通ったものを公開(既定は予行)")):
         d = sub.add_parser(name, help=hlp)
         d.add_argument("dist")

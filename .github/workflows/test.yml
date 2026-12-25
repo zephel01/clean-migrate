@@ -26,7 +26,7 @@ jobs:
         with: { terraform_version: "1.17.3" }
       - name: Terraform
         working-directory: infra/cloudflare
-        run: terraform fmt -check && terraform init -backend=false && terraform validate
+        run: terraform fmt -check -recursive && terraform init -backend=false && terraform validate && terraform test
       - name: CloudFormation
         run: pipx run cfn-lint==1.64.0 -r us-east-1 -t infra/aws/site.yaml
       - name: Compose
