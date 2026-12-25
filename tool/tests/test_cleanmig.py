@@ -7,6 +7,7 @@ import gzip
 import http.server
 import io
 import json
+import ssl
 import sys
 import tempfile
 import threading
@@ -379,6 +380,11 @@ s1._domainkey\t1\tIN\tTXT\t"v=DKIM1; p=%s" "%s"
         r.pop(("mail.example.jp", "A"))
         self.assertIn(("HIGH", "メールの届け先", "mail.example.jp"), self.dns(r))
 
+    def test_caa_without_new_issuer(self):
+        for issuer, want in (("jprs.jp", "MEDIUM"), ("letsencrypt.org", "INFO")):
+            got = self.dns({**self.BASE, ("example.jp", "CAA"): ["0 issue " + issuer]})
+            self.assertIn((want, "CAA", "example.jp"), got)
+
     def test_nested_subdomains(self):
         r = {**self.BASE, ("shop.example.jp", "A"): ["192.0.2.1"], ("www.shop.example.jp", "A"): ["192.0.2.1"], ("a.dev.example.jp", "A"): ["192.0.2.2"]}
         with mock.patch.object(c, "ct_names", return_value=["dev.example.jp", "a.dev.example.jp", "gone.example.jp"]):
@@ -414,6 +420,58 @@ s1._domainkey\t1\tIN\tTXT\t"v=DKIM1; p=%s" "%s"
     def test_txt_is_normalized(self):
         self.assertEqual(c.rr_value("TXT", '"v=DKIM1; p=AB" "CD\\;"'), "v=DKIM1; p=ABCD;")
         self.assertEqual(c.rr_value("MX", "10 Mail.Example.JP."), "10 mail.example.jp")
+
+
+class Cert(Base):
+    @staticmethod
+    def made(names, start, end, issuer="Let's Encrypt", org=None):
+        """今日を0日目として、start日目から end日目まで有効な証明書。"""
+        import datetime as dt
+        day = lambda n: (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=n, hours=1)).strftime("%b %d %H:%M:%S %Y GMT")
+        return {"subject": ((("commonName", names[0]),),) + (((("organizationName", org),),) if org else ()), "issuer": ((("organizationName", issuer),),),
+                "notBefore": day(start), "notAfter": day(end), "subjectAltName": tuple(("DNS", n) for n in names)}
+
+    def cert(self, answers, *args):
+        def fake(host, port, ip=None, check_name=True):
+            r = answers[(host, port, check_name)] if (host, port, check_name) in answers else answers[(host, port)]
+            if isinstance(r, Exception):
+                raise r
+            return r
+        with mock.patch.object(c, "tls_get", side_effect=fake), mock.patch.object(c, "has_ca", return_value=True):
+            run("cert", *args, "--out", self.t / "r")
+        self.r = json.loads((self.t / "r/report.json").read_text("utf-8"))
+        return {(f["severity"], f["category"], f["where"]) for f in self.r["findings"]}
+
+    def test_healthy_is_quiet(self):
+        self.assertEqual(self.cert({("www.example.jp", 443): (self.made(["www.example.jp"], -30, 60), "")}, "www.example.jp"), set())
+        self.assertIn("あと60日、全90日", self.r["facts"]["www.example.jp"])
+
+    def test_things_to_notice(self):
+        got = self.cert({("www.example.jp", 443): (self.made(["www.example.jp", "a.b.example.jp"], -355, 10, org="Example KK"), "max-age=300; includeSubDomains")}, "www.example.jp")
+        self.assertEqual({(s, k) for s, k, _ in got}, {("MEDIUM", "期限"), ("INFO", "証明書の種類"), ("MEDIUM", "https必須(HSTS)"), ("INFO", "同じ証明書の名前")})
+
+    def test_short_lived_certificate_is_not_flagged(self):
+        self.assertEqual(self.cert({("www.example.jp", 443): (self.made(["www.example.jp"], -2, 5), "max-age=0")}, "www.example.jp"), set())
+
+    def test_bad_certificates(self):
+        def bad(code):
+            e = ssl.SSLCertVerificationError("x")
+            e.verify_code, e.verify_message = code, "x"
+            return e
+        got = self.cert({("old.example.jp", 443): bad(10), ("www.example.jp", 443): bad(62), ("www.example.jp", 443, False): (self.made(["other.example"], -1, 80), ""),
+                         ("mail.example.jp", 993): bad(20), ("off.example.jp", 443): OSError("refused")},
+                        "old.example.jp", "www.example.jp", "mail.example.jp:993", "off.example.jp")
+        self.assertTrue({("HIGH", "証明書", "old.example.jp"), ("HIGH", "証明書", "www.example.jp"), ("MEDIUM", "証明書", "mail.example.jp:993")} <= got)
+        self.assertTrue(any("off.example.jp" in g for g in self.r["not_checked"]))
+
+    def test_python_without_ca_list_stops(self):
+        with mock.patch.object(c, "has_ca", return_value=False), self.assertRaises(SystemExit):
+            run("cert", "www.example.jp", "--out", self.t / "r")
+
+    def test_input_errors(self):
+        for bad in ("https://www.example.jp", "www.example.jp:0", "x"):
+            with self.assertRaises(SystemExit):
+                run("cert", bad, "--out", self.t / "r")
 
 
 class Export(Base):

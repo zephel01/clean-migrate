@@ -48,7 +48,7 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 
 ## 続き: 汚染を持ち込まずに出し直す
 
-**1人で、自分のPCとCloudflareだけに移すなら、[はじめての移行](docs/getting-started.ja.md) を上から順に進めてください。** DNSの切り替えと、メールをどうするかも扱います。
+**1人で、自分のPCとCloudflareだけに移すなら、[はじめての移行](docs/getting-started.ja.md) を上から順に進めてください。** DNSの切り替え、証明書をどこで作るか、メールをどうするかも扱います。
 
 調べたあとは、本体・テーマ・プラグインを公式から入れ直し、検査した画像とDBだけを持ち込み、公開側を静的ファイルにするところまで、同じ道具でできます。ここから先は使わなくてもかまいません。
 
@@ -79,6 +79,7 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 | `logs` | 指定したアクセスログと、`scan` の結果 | `--out` のレポートだけ | なし |
 | `summary` | `scan` と `logs` の結果 | `--out` のまとめだけ | なし |
 | `dns` | 指定したドメインの、外から見えるDNS(`--zone-file` を付けると、Cloudflareから書き出したファイルも) | `--out` のレポートと、今のDNSの控え | cloudflare-dns.com(調べる名前だけを送る)。`--ct` を付けるとcrt.sh(ドメイン名を送る) |
+| `cert` | 指定したホストの証明書と、トップページの応答の見出し | `--out` のレポートだけ | 指定したホストだけ |
 | `export` | 指定したWordPressのページ | `--out` の空フォルダ | `--origin` に指定した1か所だけ |
 | `gate` | 公開予定のフォルダ | `--out` のレポートだけ | なし |
 | `deploy` | 公開予定のフォルダ | `--work` に版の控え | 予行: npm(cf CLIの取得)。`--apply`: Cloudflare または AWS |
@@ -115,7 +116,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 `gate` でHIGHが残っていると `deploy` は公開しません。心当たりのある外部スクリプトは `--allow-host` で1つずつ許可します。
 
-`scan` / `logs` / `dns` / `gate` の終了コード: 0=検出なし、1=HIGHかMEDIUMあり、2=検出なしだが未検査あり。
+`scan` / `logs` / `dns` / `cert` / `gate` の終了コード: 0=検出なし、1=HIGHかMEDIUMあり、2=検出なしだが未検査あり。
 
 詳しい手順は [移行手順書](docs/migration-guide.ja.md) にあります。
 
@@ -137,6 +138,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 | 診断、静的化、公開前検査 | 擬似環境で確認 |
 | アクセスログの調査 | WordPress 7.2とApacheで実際に作ったログ、擬似ログ100万行で確認。**レンタルサーバーの実物のログでは未確認** |
 | 切り替え前のDNSの確認(`dns`) | 実在するドメインの読み取りと、架空の設定での判定を確認。**実際の切り替えには未使用** |
+| 証明書の確認(`cert`) | 実在するサイトと、期限切れなどの試験用サイトで確認 |
 | 自分のPCだけで使うWordPress(`cms/local.yaml`) | Docker(Linux)で、旧DBの取り込みから静的化、公開前検査まで確認。MacとWindowsは未確認 |
 | 隔離コンテナでの検査 | 実機(Ubuntu)で確認 |
 | Cloudflareへの公開、Access、Tunnelの奥のWordPress | 実環境で確認 |

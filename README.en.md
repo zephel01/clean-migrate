@@ -51,7 +51,7 @@ If you suspect the backup is infected, do not examine it on your everyday machin
 
 ## Next step: republish without carrying over the contamination
 
-If you work alone and only need your own PC and Cloudflare, follow [Getting started](docs/getting-started.ja.md) (in Japanese) from the top. It also covers switching DNS and what to do about email.
+If you work alone and only need your own PC and Cloudflare, follow [Getting started](docs/getting-started.ja.md) (in Japanese) from the top. It also covers switching DNS, where certificates are created, and what to do about email.
 
 After checking, the same tool can take you further: reinstall core, themes and plugins from official sources, bring over only the inspected images and database, and publish the site as static files. This part is optional.
 
@@ -82,6 +82,7 @@ After editing a post, export and deploy again to update the public site.
 | `logs` | The given access logs and the `scan` result | Report in `--out` | Nothing |
 | `summary` | The `scan` and `logs` results | Summary in `--out` | Nothing |
 | `dns` | Publicly visible DNS of the given domain (and, with `--zone-file`, a file exported from Cloudflare) | In `--out`: the report and a copy of the current DNS | cloudflare-dns.com, sending only the names to look up. With `--ct`, also crt.sh, sending the domain name |
+| `cert` | Certificates of the given hosts and the response headers of their top page | Report in `--out` | Only the given hosts |
 | `export` | Pages of the given WordPress | An empty `--out` folder | Only the single `--origin` |
 | `gate` | The folder to publish | Report in `--out` | Nothing |
 | `deploy` | The folder to publish | A copy of the release in `--work` | Dry run: npm, to get the cf CLI. `--apply`: Cloudflare or AWS |
@@ -118,7 +119,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 `deploy` refuses to publish while `gate` reports a HIGH finding. Approve external scripts you recognize one at a time with `--allow-host`.
 
-Exit codes of `scan` / `logs` / `dns` / `gate`: 0 = nothing found, 1 = HIGH or MEDIUM findings, 2 = nothing found, but some items were not checked.
+Exit codes of `scan` / `logs` / `dns` / `cert` / `gate`: 0 = nothing found, 1 = HIGH or MEDIUM findings, 2 = nothing found, but some items were not checked.
 
 The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japanese).
 
@@ -140,6 +141,7 @@ The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japa
 | Scan, static export, pre-publish check | Tested in a simulated environment |
 | Access log analysis | Tested on logs produced by a real WordPress 7.2 on Apache, and on one million synthetic lines. **Not tested on real logs from a shared hosting provider** |
 | DNS check before switching (`dns`) | Tested by reading real domains and on made-up settings. **Not yet used for a real switch** |
+| Certificate check (`cert`) | Tested on real sites and on public test sites with expired and otherwise bad certificates |
 | WordPress on your own PC (`cms/local.yaml`) | Tested in Docker on Linux, from importing an old database to static export and the pre-publish check. Not tested on Mac or Windows |
 | Inspection in the isolated container | Tested on a real machine (Ubuntu) |
 | Publishing to Cloudflare, Access, WordPress behind Tunnel | Tested in a live environment |

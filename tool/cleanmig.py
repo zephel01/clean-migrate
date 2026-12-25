@@ -6,6 +6,7 @@
   summary scan と logs の結果を1枚にまとめる
   export  手元の隔離環境で再構築したWordPressを静的ファイルへ書き出す
   dns     今のDNSを調べ、Cloudflareへ切り替える前に、メールが止まる形や写し漏れを知らせる
+  cert    今の証明書の発行元、期限、入っている名前を調べる
   gate    公開するフォルダを検査し、問題があれば止める
   deploy  gate を通ったものだけを Cloudflare / AWS へ公開する(既定は予行)
 
@@ -25,6 +26,8 @@ import platform
 import posixpath
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -1766,7 +1769,11 @@ def cmd_dns(a):
         rep.add("HIGH" if n in proxied else "MEDIUM", "二重のサブドメイン", n,
                 ("プロキシ(オレンジの雲)になっている。" if n in proxied else "") + "Cloudflareの無料の証明書は1段目までなので、プロキシやAccess、Tunnelを通すとhttpsで開けない。まだ使う名前かを確かめ、不要なら写さない。使うなら1段の名前に変えるか、「DNSのみ」のままにする")
     if (domain, "CAA") in now:
-        rep.add("INFO", "CAA", domain, "証明書の発行元を制限している。新しい公開先の発行元が含まれるか確かめる", ", ".join(now[(domain, "CAA")]))
+        caa = list(now[(domain, "CAA")])
+        ok = [x for x in CF_CAS if any(re.search(r"\bissue\s+" + re.escape(x), v) for v in caa)]
+        limited = any(re.search(r"\bissue\s", v) for v in caa)
+        rep.add("MEDIUM" if limited and not ok else "INFO", "CAA", domain, "証明書の発行元を制限している。" + (
+            "Cloudflareが使う発行元(%s)がなく、新しい証明書を作れないことがある。切り替える前に足す" % ", ".join(CF_CAS) if limited and not ok else "引っ越し先の発行元が含まれるか確かめる"), ", ".join(caa))
     slow = sorted("%s %s=%d秒" % (n, k, t) for (n, k), t in ttls.items() if (n, k) in now and k in ("A", "AAAA", "CNAME", "MX") and t > 3600)
     if slow:
         rep.add("INFO", "TTL", domain, "長いTTL。切り替えの前日までに300秒へ下げると、戻すときに早い", ", ".join(slow[:5]))
@@ -1811,6 +1818,113 @@ def cmd_dns(a):
     (out / "dns-before.txt").write_text("\n".join(lines) + "\n", "utf-8")
     print("今のDNSの控え: %s" % (out / "dns-before.txt"))
     return code
+
+
+# ---------------------------------------------------------------- certificates
+
+CF_CAS = ("letsencrypt.org", "pki.goog", "ssl.com")  # Cloudflareが証明書の発行に使う会社のCAA値
+TLS_WHY = {10: ("HIGH", "期限が切れている"), 18: ("HIGH", "自分で作った証明書(自己署名)で、ブラウザに警告が出る"),
+           19: ("HIGH", "信頼されていない発行元の証明書"), 20: ("MEDIUM", "発行元をたどれない(中間証明書の入れ忘れなど)"),
+           21: ("MEDIUM", "発行元をたどれない(中間証明書の入れ忘れなど)"), 62: ("HIGH", "この名前用の証明書ではない")}
+
+
+def tls_get(host, port, ip=None, check_name=True):
+    """TLSでつなぎ、(証明書, HSTSの値) を返す。443番だけは見出し(HEAD)も1回読む。"""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = check_name
+    with socket.create_connection((ip or host, port), timeout=15) as raw, ctx.wrap_socket(raw, server_hostname=host) as s:
+        cert, hsts = s.getpeercert(), ""
+        if port == 443:
+            s.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nConnection: close\r\n\r\n" % (host, UA)).encode())
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 65536:
+                part = s.recv(8192)
+                if not part:
+                    break
+                head += part
+            m = re.search(rb"^strict-transport-security:\s*([^\r\n]+)", head, re.I | re.M)
+            hsts = m.group(1).decode("latin-1") if m else ""
+        return cert, hsts
+
+
+def has_ca():
+    """発行元の一覧がないPythonでは、正しい証明書まで「たどれない」と出てしまう。"""
+    p = ssl.get_default_verify_paths()
+    return bool(ssl.create_default_context().cert_store_stats()["x509_ca"] or p.cafile or p.capath and any(Path(p.capath).glob("*")))
+
+
+def cmd_cert(a):
+    out = safe_out(a.out)
+    if not has_ca():
+        raise SystemExit("このPythonには、信頼する発行元の一覧がありません。Macでpython.orgから入れた場合は、"
+                         "「アプリケーション」の Python フォルダにある Install Certificates.command を実行してください")
+    rep = Report("証明書 確認レポート", ", ".join(a.host))
+    if a.ip:
+        try:
+            ipaddress.ip_address(a.ip)
+        except ValueError:
+            raise SystemExit("--ip はIPアドレスで指定してください: %s" % a.ip)
+    targets = []
+    for h in a.host:
+        name, _, port = h.strip().lower().partition(":")
+        try:
+            name = name.rstrip(".").encode("idna").decode()
+        except UnicodeError:
+            name = ""
+        if not HOSTNAME.match(name) or port and not (port.isdigit() and 0 < int(port) < 65536):
+            raise SystemExit("www.example.com か mail.example.com:993 の形で指定してください: %s" % h)
+        targets.append((name, int(port or 443)))
+    now = dt.datetime.now(dt.timezone.utc)
+    seen = 0
+    for host, port in dict.fromkeys(targets):
+        where = host if port == 443 else "%s:%d" % (host, port)
+        rep.contacted.append("%s:%d%s" % (host, port, " (%s)" % a.ip if a.ip else ""))
+        cert = None
+        try:
+            cert, hsts = tls_get(host, port, a.ip)
+        except ssl.SSLCertVerificationError as e:
+            sev, why = TLS_WHY.get(e.verify_code, ("HIGH", "正しい証明書として確かめられない"))
+            if e.verify_code == 62:
+                try:
+                    cert, hsts = tls_get(host, port, a.ip, check_name=False)
+                except (OSError, ValueError):
+                    pass
+            names = [v for k, v in (cert or {}).get("subjectAltName", ()) if k == "DNS"]
+            rep.add(sev, "証明書", where, why, "この証明書の名前: " + ", ".join(names[:5]) if names else e.verify_message or "")
+        except (OSError, ValueError) as e:
+            rep.gap("つながらない、またはTLSを使っていない: %s (%s)" % (where, e))
+            continue
+        seen += 1
+        if not cert:
+            continue
+        flat = lambda k: {n: v for rdn in cert.get(k, ()) for n, v in rdn}
+        start, end = (dt.datetime.fromtimestamp(ssl.cert_time_to_seconds(cert[k]), dt.timezone.utc) for k in ("notBefore", "notAfter"))
+        left, life = (end - now).days, (end - start).days
+        names = [v.lower() for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+        issuer = flat("issuer")
+        rep.fact(where, "発行元 %s / 期限 %s(あと%d日、全%d日) / 名前 %s%s" % (
+            issuer.get("organizationName") or issuer.get("commonName", "不明"), end.astimezone().strftime("%Y-%m-%d"), left, life,
+            ", ".join(names[:6]), " ほか%d件" % (len(names) - 6) if len(names) > 6 else ""))
+        if 0 <= left < max(3, min(21, life * 0.2)):
+            rep.add("MEDIUM", "期限", where, "期限が近い。自動更新が動いているか確かめる。DNSの切り替えと重なると、更新に失敗することがある", "あと%d日" % left)
+        if life > 100:
+            rep.add("INFO", "証明書の種類", where, "期限の長い証明書。買ったものか、手で更新しているものの可能性。引っ越し先では新しく作るので、更新の手配を止めてよいか確かめる", "全%d日" % life)
+        org = flat("subject").get("organizationName")
+        if org:
+            rep.add("INFO", "証明書の種類", where, "会社名の入った証明書。Cloudflareが自動で作る証明書には、会社名は入らない", org)
+        if re.search(r"max-age\s*=\s*\"?[1-9]", hsts, re.I):
+            wide = "includesubdomains" in hsts.lower()
+            rep.add("MEDIUM" if wide else "INFO", "https必須(HSTS)", where, "一度開いた人のブラウザは、https以外で開かなくなる。証明書ができる前に切り替えると、表示できない" +
+                    ("。この設定は、すべてのサブドメインに効く" if wide else ""), hsts)
+        others = sorted(set(names) - {h for h, _ in targets})
+        if others:
+            rep.add("INFO", "同じ証明書の名前", where, "この証明書には、ほかの名前も入っている。引っ越しの対象か、もう使っていないかを確かめる", ", ".join(others[:12]))
+    if not seen:
+        rep.gap("1つも証明書を読めなかった")
+    if port_help := [w for w in a.host if w.lower().startswith(("mail.", "imap.", "smtp.", "pop.")) and ":" not in w]:
+        rep.gap("メール用の証明書は443番では分からない。%s:993 のように、メールソフトに設定した番号を付けて調べる" % port_help[0])
+    rep.notes = ["外から見える証明書だけを調べている。証明書も設定も変えていない", "古い秘密鍵は引き継がない。引っ越し先で新しく作る"]
+    return finish(rep, out)
 
 
 # ---------------------------------------------------------------- HTML helpers
@@ -2249,6 +2363,11 @@ def main(argv=None):
     n.add_argument("--ct", action="store_true", help="証明書の公開記録(crt.sh)から、使われていた名前も探す")
     n.add_argument("--out", required=True)
     n.set_defaults(fn=cmd_dns)
+    t = sub.add_parser("cert", help="今の証明書を調べる(読み取り専用)")
+    t.add_argument("host", nargs="+", help="www.example.com や mail.example.com:993")
+    t.add_argument("--ip", help="DNSではなく、このIPへつなぐ。切り替える前の新しいサーバーを調べるとき")
+    t.add_argument("--out", required=True)
+    t.set_defaults(fn=cmd_cert)
     for name, fn, hlp in (("gate", cmd_gate, "公開フォルダを検査"), ("deploy", cmd_deploy, "検査に通ったものを公開(既定は予行)")):
         d = sub.add_parser(name, help=hlp)
         d.add_argument("dist")
