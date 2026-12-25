@@ -121,7 +121,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 Exit codes of `scan` / `logs` / `dns` / `cert` / `gate`: 0 = nothing found, 1 = HIGH or MEDIUM findings, 2 = nothing found, but some items were not checked.
 
-The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japanese).
+The full procedure is in the [migration guide](docs/migration-guide.ja.md) (Japanese). The [service inventory](docs/service-inventory.ja.md) (Japanese) lists Onamae.com and ConoHa services that are easy to miss, and the order for transferring a domain.
 
 ## Folders
 

@@ -14,6 +14,7 @@
 - Accessで守るホスト名が二重のサブドメインのときは、`terraform plan` で止める
 - `cms/local.yaml`: 自分のPCだけで使うWordPress
 - `docs/getting-started.ja.md`: 1人向けの手順書
+- `docs/service-inventory.ja.md`: お名前.comとConoHaの契約の棚卸し表と、ドメインを移管する順番
 - 仮公開(`--workers-dev`)は検索に載せない
 - `share.txt`: Issueに貼るための、場所や名前を含まない要約
 - プラグインの入れ直し一覧と、照合できないテーマの検査票

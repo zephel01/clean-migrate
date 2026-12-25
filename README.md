@@ -118,7 +118,7 @@ python3 tool/cleanmig.py deploy ./dist --target cloudflare --name my-site \
 
 `scan` / `logs` / `dns` / `cert` / `gate` の終了コード: 0=検出なし、1=HIGHかMEDIUMあり、2=検出なしだが未検査あり。
 
-詳しい手順は [移行手順書](docs/migration-guide.ja.md) にあります。
+詳しい手順は [移行手順書](docs/migration-guide.ja.md) にあります。お名前.comとConoHaの契約の移し忘れを防ぐ表と、ドメインを移管する順番は [契約の棚卸し](docs/service-inventory.ja.md) にまとめました。
 
 ## フォルダ
 
