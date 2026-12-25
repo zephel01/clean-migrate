@@ -72,6 +72,14 @@ git --version; python3 --version; node --version; docker version
 
 - [ ] 4つとも番号が出た。Dockerだけエラーなら、Docker Desktopの起動と、「Settings」→「Resources」→「WSL Integration」を見る
 
+### Cloudflareのアカウント(共通)
+
+1. https://dash.cloudflare.com/sign-up で登録し、届いたメールでアドレスを確認する。**移すドメインのメールアドレスは使わない**
+2. プロフィール →「Authentication」で2段階認証を入れ、バックアップコードを保存する
+3. 「Workers & Pages」を一度開き、「Your subdomain」の名前を控える。`preview` の途中で聞かれる
+
+- [ ] `〇〇.workers.dev` の〇〇が分かった
+
 ## 3. 仮の公開をする
 
 共通:
