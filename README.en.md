@@ -53,10 +53,18 @@ If you suspect the backup is infected, do not examine it on your everyday machin
 
 After checking, the same tool can take you further: reinstall core, themes and plugins from official sources, bring over only the inspected images and database, and publish the site as static files. This part is optional.
 
-```
-Visitors ─→ Cloudflare WAF ─→ static site (Workers, or S3 + CloudFront)
-Admins   ─→ Cloudflare Access ─→ Tunnel ─→ WordPress (no public ports)
-```
+### Before and after
+
+![Before: visitors, admins and attackers all reach WordPress on the same shared server directly. After: Cloudflare WAF and Access sit in front, visitors see only a static site, and WordPress runs in Docker with no public ports, reached through a Tunnel](docs/images/architecture.en.png)
+
+| | Before | After | Provided by |
+|---|---|---|---|
+| What people read | WordPress builds each page on request | Finished static files only | `export` / `gate` / `deploy` |
+| Entrance | Requests reach the server directly | Requests pass through Cloudflare WAF | [`infra/cloudflare/`](infra/cloudflare) |
+| Admin screens | Anyone can reach the login page | Only people approved in Access can reach it | [`infra/cloudflare/`](infra/cloudflare) |
+| WordPress and database | On the public server | In Docker with no public ports, connected through a Tunnel | [`cms/`](cms) |
+
+After editing a post, export and deploy again to update the public site.
 
 ## What this tool does and does not do
 

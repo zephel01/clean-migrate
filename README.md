@@ -50,10 +50,18 @@ python3 tool/cleanmig.py summary --scan ./reports/scan/report.json --logs ./repo
 
 調べたあとは、本体・テーマ・プラグインを公式から入れ直し、検査した画像とDBだけを持ち込み、公開側を静的ファイルにするところまで、同じ道具でできます。ここから先は使わなくてもかまいません。
 
-```
-訪問者 ─→ Cloudflare WAF ─→ 静的サイト(Workers または S3 + CloudFront)
-管理者 ─→ Cloudflare Access ─→ Tunnel ─→ WordPress(公開ポートなし)
-```
+### 移行前と移行後の構成
+
+![移行前は、訪問者・管理者・攻撃者が同じレンタルサーバーのWordPressに直接届く。移行後は、前段にCloudflareのWAFとAccessを置き、訪問者には静的サイトだけを見せ、WordPressは公開ポートのないDockerの中でTunnelを通して使う](docs/images/architecture.ja.png)
+
+| | 移行前 | 移行後 | 使うもの |
+|---|---|---|---|
+| 見せる場所 | WordPressがその場でページを作る | 完成済みの静的ファイルだけ | `export` / `gate` / `deploy` |
+| 入口 | サーバーに直接届く | Cloudflare WAFを通る | [`infra/cloudflare/`](infra/cloudflare) |
+| 管理画面 | 誰でもログイン画面まで届く | Accessで許可した人だけが届く | [`infra/cloudflare/`](infra/cloudflare) |
+| WordPressとDB | 公開サーバーの中 | 公開ポートのないDockerの中。Tunnelでつなぐ | [`cms/`](cms) |
+
+記事を直したら、静的化と公開をやり直すと反映されます。
 
 ## このツールがすること・しないこと
 
